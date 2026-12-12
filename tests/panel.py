@@ -19,7 +19,7 @@ class Fixture(BaseHTTPRequestHandler):
   if self.path=='/api/wifi-repeater':return self.send(state)
   if self.path=='/api/wifi-repeater/radio':return self.send(identity)
   if self.path=='/unsupported':
-   state.update(available=False,nat=False,reason='spare_busy');identity.update(status='unknown-build',probe_allowed=False);return self.send({})
+   state.update(available=False,nat=False,reason='w1_concurrency');identity.update(status='unknown-build',probe_allowed=False);return self.send({})
   if self.path=='/bridge':
    state.update(available=True,nat=True,reason='ok',bridge=True);return self.send({})
   if self.path=='/done':
