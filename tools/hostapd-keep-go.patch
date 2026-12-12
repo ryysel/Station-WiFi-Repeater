@@ -1,0 +1,20 @@
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -3015 +3015,4 @@
+-	if (drv->hostapd || bss->static_ap)
++	if (drv->hostapd && driver_params &&
++	    os_strcmp(driver_params, "station_keep_go=1") == 0)
++		nlmode = NL80211_IFTYPE_P2P_GO;
++	else if (drv->hostapd || bss->static_ap)
+@@ -7368 +7371,10 @@
+-	mode_switch_res = nl80211_set_mode(drv, drv->ifindex, nlmode);
++	/* A separate GO was created before starting hostapd. Selecting AP
++	 * would compete with the station; even setting GO again may restart
++	 * its firmware context. Only accept the existing GO in this mode. */
++	if (drv->hostapd && nlmode == NL80211_IFTYPE_P2P_GO) {
++		if (nl80211_get_ifmode(bss) != nlmode)
++			return -1;
++		mode_switch_res = 0;
++	} else {
++		mode_switch_res = nl80211_set_mode(drv, drv->ifindex, nlmode);
++	}

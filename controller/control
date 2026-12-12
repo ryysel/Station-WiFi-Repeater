@@ -250,6 +250,9 @@ rsn_pairwise=CCMP
 auth_algs=1
 wpa_psk=$psk
 CFG
+if [ "$route" = go ]; then
+    echo 'driver_params=station_keep_go=1' >>"$job/ap.conf"
+fi
 unset psk
 "$base/hostapd" "$job/ap.conf" 9>&- </dev/null >/dev/null 2>&1 & record ap "$!"
 stage=address
@@ -286,6 +289,9 @@ until "$base/hostapd_cli" -p "$job/hostapd" -i "$iface" status 2>/dev/null | gre
     i=$((i+1)); sleep 1
 done
 owned ap && owned dhcp || fail 'Access point or DHCP failed to start'
+if [ "$route" = go ]; then
+    "$base/iw" dev "$iface" info | grep -Eq '^[[:space:]]*type P2P-GO$' || fail 'AP interface unavailable'
+fi
 stage=uplink
 live=$(uplink || :)
 printf '%s\n' "$live" | grep -qx wpa_state=COMPLETED &&

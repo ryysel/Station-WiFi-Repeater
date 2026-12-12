@@ -1,6 +1,6 @@
 # Сборка из исходников
 
-На Linux понадобятся Git, Bash, GNU Make, GCC, binutils, pkg-config, autoconf, automake, libtool, flex, bison, gettext, curl, tar, xz, bzip2, zstd, Python 3.11+ с PyYAML, Rust с Cargo и rustup. Добавьте в `PATH` два кросс-комплекта musl с Linux UAPI headers (`aarch64-linux-musl-gcc` и `arm-linux-musleabihf-gcc`, а также соответствующие `ar`, `ranlib`, `strip`). Используйте свежую папку без пробелов. Все команды ниже — на ПК, не на станции.
+На Linux понадобятся Git, Bash, GNU Make, GCC, binutils, pkg-config, autoconf, automake, libtool, flex, bison, gettext, curl, patch, tar, xz, bzip2, zstd, Python 3.11+ с PyYAML, Rust с Cargo и rustup. Добавьте в `PATH` два кросс-комплекта musl с Linux UAPI headers (`aarch64-linux-musl-gcc` и `arm-linux-musleabihf-gcc`, а также соответствующие `ar`, `ranlib`, `strip`). Используйте свежую папку без пробелов. Все команды ниже — на ПК, не на станции.
 
 ## 1. Закреплённые версии
 
@@ -25,6 +25,8 @@ bash ../tools/build.sh
 ```
 
 Скрипт загружает исходники по [списку с SHA-256](../tools/sources.list), собирает статические `iw`, `hostapd`, `hostapd_cli`, `iptables` и BusyBox с `udhcpd` и `timeout`. Динамические библиотеки на станции для них не нужны. Для `mango` используются программы ARMv7, для остальных целей — ARM64. Затем собирает `station-wifi-repeater` и `wifi-command` для обеих архитектур, формирует по одному YAM-архиву на каждую из 12 целей и проверяет все файлы по манифесту. Готовые пакеты лежат в `work/dist/`.
+
+Для отдельных интерфейсов P2P-GO сборка применяет [патч к hostapd 2.11](../tools/hostapd-keep-go.patch). По параметру `station_keep_go=1` он проверяет уже созданную роль вместо переключения в AP. Для обычной точки этот параметр не передаётся. Проверка роли повторяется после запуска, до включения пересылки. Не подменяйте комплектный `hostapd` системным.
 
 Для повторной упаковки используйте новое имя каталога, например `bash ../tools/build.sh dist2`. Если меняли исходники статических утилит или параметры компиляции, начните со свежего `work`. Условия сторонних компонентов смотрите в их исходных деревьях и `share/luna/plugins/station-wifi.engine/licenses` пакета. Для распространения сборок дополнительно учитывайте условия выдачи соответствующих исходников и перелинковки статических библиотек.
 

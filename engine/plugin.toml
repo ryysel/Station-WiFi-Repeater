@@ -1,6 +1,6 @@
 id = "station-wifi.engine"
 name = "Служба Wi-Fi-репитера"
-version = "0.1.0-pilot.6"
+version = "0.1.0-pilot.7"
 entry = "station-wifi-repeater"
 permissions = ["exec"]
 

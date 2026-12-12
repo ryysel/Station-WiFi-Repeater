@@ -149,7 +149,7 @@ function clearNatReport() {
 }
 field('nat-report').onclick = () => {
   const box = field('nat-output');
-  box.value = JSON.stringify({kit:'pilot.6', mode:'nat', failure:natFailure || {action:'client',stage:'client',code:'owner_observation'}, radio:radioReport(inventory)}, null, 2);
+  box.value = JSON.stringify({kit:'pilot.7', mode:'nat', failure:natFailure || {action:'client',stage:'client',code:'owner_observation'}, radio:radioReport(inventory)}, null, 2);
   field('nat-preview').hidden = false;
   field('nat-report').setAttribute('aria-expanded','true');
   box.focus(); box.select();
@@ -203,7 +203,7 @@ field('probe').onclick = () => identify(true);
 field('observation').onchange = () => {field('send').hidden = field('output').hidden = true;};
 field('report').onclick = () => {
   const box = field('output');
-  box.value = JSON.stringify({kit:'pilot.6',radio:radioReport(inventory),nat:state?.nat === true,nat_reason:codeOf(state?.reason, state?.reason === 'ok' ? 'ok' : null),owner_observation:field('observation').value}, null, 2);
+  box.value = JSON.stringify({kit:'pilot.7',radio:radioReport(inventory),nat:state?.nat === true,nat_reason:codeOf(state?.reason, state?.reason === 'ok' ? 'ok' : null),owner_observation:field('observation').value}, null, 2);
   field('send').hidden = false; box.hidden = false; box.focus(); box.select();
 };
 identify();

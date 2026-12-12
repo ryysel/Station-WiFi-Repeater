@@ -40,8 +40,15 @@ if [[ ! -x $out/iw ]]; then
     make -C iw-6.9 -j"$jobs" NO_PKG_CONFIG=1 CC="$CC" EXTRA_CFLAGS="-I$work/sys/include -DCONFIG_LIBNL30" LIBS='-lnl-genl-3 -lnl-3 -lm' LDFLAGS="-static -L$work/sys/lib"
     cp iw-6.9/iw "$out/"
 fi
-if [[ ! -x $out/hostapd ]]; then
-    (cd hostapd-2.11/hostapd
+# Upstream hostapd converts a pre-created GO to an AP on startup. A cached
+# unpatched binary would silently ignore the controller's driver_params.
+go_patch=$here/hostapd-keep-go.patch
+if [[ ! -x $out/hostapd || ! -x $out/hostapd_cli ]] || ! cmp -s "$go_patch" "$work/hostapd.applied"; then
+    (src=$(mktemp -d "$work/hostapd-go.XXXXXX")
+     trap 'rm -rf "$src"' EXIT
+     tar -xf "$work/../sources/hostapd-2.11.tar.gz" --strip-components=1 --no-same-owner -C "$src"
+     patch --batch --fuzz=0 -p1 -d "$src" <"$go_patch"
+     cd "$src/hostapd"
      cat >.config <<CFG
 CONFIG_DRIVER_NL80211=y
 CONFIG_LIBNL32=y
@@ -56,7 +63,8 @@ CONFIG_IEEE80211N=y
 CONFIG_IEEE80211AC=y
 CFG
      make -j"$jobs" CC="$CC" hostapd hostapd_cli
-     cp hostapd hostapd_cli "$out/")
+     cp hostapd hostapd_cli "$out/"
+     cp "$go_patch" "$work/hostapd.applied")
 fi
 unset LDFLAGS
 if [[ ! -x $out/busybox ]]; then
