@@ -40,17 +40,79 @@ get_dns() {
     fi
     awk '$1=="nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^127[.]/ {print $2;exit}' /etc/resolv.conf 2>/dev/null
 }
+# A factory W1 exposes two wireless devices on one SDIO function. Borrow only a
+# spare managed interface. Do not detach it from another service or flush its IPs.
+# W1 dhcpcd assigns an idle p2p0 a fallback 169.254/16 address. Only
+# accept that exact daemon-owned fallback and IPv6 link-local addresses.
+idle_addresses() {
+    addresses=$(ip addr show dev p2p0) || return 1
+    ipv4=$(printf '%s\n' "$addresses" | awk '
+        $1=="inet6" && ($2 !~ /^fe[89ab][0-9a-f]:/ || $0 !~ /scope link/) {exit 1}
+        $1=="inet" {
+            if (++n>1 || $2 !~ /^169[.]254[.][0-9]+[.][0-9]+\/16$/) exit 1
+            split($2,a,"/"); print a[1]
+        }') || return 1
+    if [ -n "$ipv4" ]; then
+        lease=$(dhcpcd -U p2p0 </dev/null 2>/dev/null) || return 1
+        printf '%s\n' "$lease" | awk -v expected="$ipv4" '
+            /^reason=/ {ll=($0=="reason=IPV4LL")}
+            ll && $0=="ip_address=" expected {found=1}
+            END {exit !found}' || return 1
+    fi
+}
+spare() {
+    [ -d /sys/class/net/p2p0 ] && [ ! -e /sys/class/net/p2p0/master ] || return 1
+    [ ! -e /run/wpa_supplicant/p2p0 ] && [ ! -e /var/run/wpa_supplicant/p2p0 ] || return 1
+    info=$("$base/iw" dev p2p0 info) || return 1
+    printf '%s\n' "$info" | grep -Eq '^[[:space:]]*type managed$' || return 1
+    [ "$("$base/iw" dev p2p0 link)" = 'Not connected.' ] || return 1
+    idle_addresses || return 1
+    [ "$(cat /sys/class/net/wlan0/address)" != "$(cat /sys/class/net/p2p0/address)" ]
+}
+# Only inspect the associated BSS in the kernel cache. Do not start a scan,
+# change the home channel or guess the width from the frequency alone.
+stock_channel() {
+    awk -v profile="$1" -v freq="$2" '
+        /^BSS / {active=($0 ~ /-- associated/); if (active) count++; next}
+        !active {next}
+        $1=="freq:" && $2==freq {same=1}
+        /primary channel: 8$/ {p8=1}
+        /secondary channel offset: no secondary$/ {none=1}
+        /STA channel width: 20 MHz$/ {ht20=1}
+        /primary channel: 44$/ {p44=1}
+        /secondary channel offset: above$/ {above=1}
+        /channel width: 1 \(80 MHz\)$/ {vht80=1}
+        /center freq segment 1: 42$/ {center=1}
+        END {
+            if (count!=1 || !same) exit 1
+            if (profile=="w1-8" && freq==2447 && p8 && none && ht20) exit 0
+            if ((profile=="w1-44" || profile=="unisoc44") && freq==5220 && p44 && above && vht80 && center) exit 0
+            exit 1
+        }'
+}
+con_mode=/sys/module/vlsicomm/parameters/con_mode
+stock_ready() {
+    "$base/iw" dev wlan0 scan dump | stock_channel "$WIFI_STOCK_PROFILE" "$1" || return 1
+    if [ "$1" = 5220 ]; then "$base/iw" dev wlan0 link | grep -q '80MHz' || return 1; fi
+}
 select_radio() {
     reason=tools
     for tool in ip flock setsid awk od; do command -v "$tool" >/dev/null || return 1; done
     for tool in iw hostapd hostapd_cli busybox; do [ -x "$base/$tool" ] || return 1; done
-    # W1 has no advertised STA+AP combination. Its second PHY shares the chip.
-    # A beacon was visible in a hardware trial but LAN management was lost.
+    # The second W1 PHY shares a chip, even though nl80211 exposes two radios.
+    stock=${WIFI_STOCK_PROFILE:-}
     driver=$(basename "$(readlink -f /sys/class/net/wlan0/phy80211/device/driver)")
     net_driver=$(basename "$(readlink -f /sys/class/net/wlan0/device/driver)")
     if [ "$driver" = aml_w1_sdio ] || [ "$net_driver" = aml_w1_sdio ] ||
        [ "$(cat /sys/module/vlsicomm/initstate 2>/dev/null)" = live ]; then
-        reason=w1_concurrency; return 1
+        reason=w1_concurrency
+        case $stock in w1-8|w1-44) ;; *) return 1;; esac
+        [ "$driver" = aml_w1_sdio ] && [ -w "$con_mode" ] && [ "$(cat "$con_mode")" = 130 ] || return 1
+    elif [ "$net_driver" = unisoc_wifi ] || [ "$(cat /sys/module/sprdwl_ng/initstate 2>/dev/null)" = live ]; then
+        reason=stock_profile
+        [ "$stock" = unisoc44 ] && [ "$net_driver" = unisoc_wifi ] || return 1
+    elif [ -n "$stock" ]; then
+        reason=stock_profile; return 1
     fi
     # Do not compete for the same interface/iptables chains with an old pilot.
     reason=iface_busy; [ ! -e /run/luna-wifi-mini2/session ] || return 1
@@ -59,6 +121,9 @@ select_radio() {
     printf '%s\n' "$link" | grep -qx wpa_state=COMPLETED || return 1
     current_freq=$(printf '%s\n' "$link" | frequency)
     reason=channel; channel_for "$current_freq" >/dev/null || return 1
+    if [ -n "$stock" ]; then
+        reason=stock_channel; stock_ready "$current_freq" || return 1
+    fi
     reason=no_dns; dns=$(get_dns) || return 1
     printf '%s\n' "$dns" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
     reason=firewall
@@ -66,41 +131,102 @@ select_radio() {
     reason=no_concurrent_ap
     phy=$(cat /sys/class/net/wlan0/phy80211/index) || return 1
     caps=$("$base/iw" phy "phy$phy" info) || return 1
-    # The stock Unisoc STA uses its GO role, not a second AP BSS.
-    if [ "$net_driver" = unisoc_wifi ] && [ "$(cat /sys/module/sprdwl_ng/initstate)" = live ] &&
-       printf '%s\n' "$caps" | grep -Eq '^[[:space:]]*\* P2P-GO$'; then
-        route=go
+    if [ "$driver" = aml_w1_sdio ]; then
+        reason=spare_busy
+        spare || return 1
+        other=$(cat /sys/class/net/p2p0/phy80211/index) || return 1
+        [ "$phy" != "$other" ] || return 1
+        [ "$(readlink -f /sys/class/net/wlan0/phy80211/device)" = "$(readlink -f /sys/class/net/p2p0/phy80211/device)" ] || return 1
+        "$base/iw" phy "phy$other" info | grep -Eq '^[[:space:]]*\* AP$' || return 1
+        route=spare; iface=p2p0
     else
-        route=$(printf '%s\n' "$caps" | combination) || return 1
+        if [ "$stock" = unisoc44 ]; then
+            printf '%s\n' "$caps" | grep -Eq '^[[:space:]]*\* P2P-GO$' || return 1
+            route=go
+        else
+            route=$(printf '%s\n' "$caps" | combination) || return 1
+        fi
+        iface=lunawifi0
     fi
-    iface=lunawifi0
     reason=iface_busy; [ ! -e /sys/class/net/lunawifi0 ] || return 1
     reason=ok
 }
 read_iface() {
     route=$(cat "$job/route") || return 1
-    case $route in ap|go) iface=lunawifi0;; *) return 1;; esac
+    case $route in ap|go) iface=lunawifi0;; spare) iface=p2p0;; *) return 1;; esac
 }
 acquire_iface() {
-    if [ "$route" = go ]; then
-        "$base/iw" dev wlan0 interface add "$iface" type __p2pgo || return 1
+    if [ "$route" = spare ]; then
+        spare || return 1
+        # On some 4.9 builds a down/up loses dhcpcd's IPv6 link-local address.
+        printf '%s\n' "$addresses" | awk '$1=="inet6" {print $2}' >"$job/link6" || return 1
+        cat "/sys/class/net/$iface/flags" >"$job/flags" || return 1
+        cat "/sys/class/net/$iface/ifindex" >"$job/ifindex" || return 1
+        touch "$job/owns-iface" || return 1
+        [ "$(cat "$con_mode")" = 130 ] || return 1
+        # Mark intent first: even an interrupted start can restore the mode.
+        touch "$job/w1-mode" || return 1
+        echo 6 >"$con_mode" && [ "$(cat "$con_mode")" = 6 ] || return 1
+        ip link set "$iface" down || return 1
     else
-        mac=$(cat /sys/class/net/wlan0/address) || return 1
-        apmac=$(printf '%02x:%s' "$(( (0x${mac%%:*} | 2) ^ 32 ))" "${mac#*:}")
-        "$base/iw" dev wlan0 interface add "$iface" type __ap addr "$apmac" || return 1
+        if [ "$route" = go ]; then
+            "$base/iw" dev wlan0 interface add "$iface" type __p2pgo || return 1
+        else
+            mac=$(cat /sys/class/net/wlan0/address) || return 1
+            apmac=$(printf '%02x:%s' "$(( (0x${mac%%:*} | 2) ^ 32 ))" "${mac#*:}")
+            "$base/iw" dev wlan0 interface add "$iface" type __ap addr "$apmac" || return 1
+        fi
+        cat "/sys/class/net/$iface/ifindex" >"$job/ifindex" || return 1
+        touch "$job/owns-iface" || return 1
     fi
-    cat "/sys/class/net/$iface/ifindex" >"$job/ifindex" || return 1
-    touch "$job/owns-iface" || return 1
     [ "$(cat "/sys/class/net/$iface/address")" != "$(cat /sys/class/net/wlan0/address)" ] || return 1
     ipv6=/proc/sys/net/ipv6/conf/$iface/disable_ipv6
     if [ -f "$ipv6" ]; then
+        cat "$ipv6" >"$job/ipv6" || return 1
         echo 1 >"$ipv6" || return 1
     fi
 }
 release_iface() {
+    released=true
+    release_link || released=false
+    if [ -f "$job/w1-mode" ]; then
+        case $(cat "$con_mode") in
+            6) echo 130 >"$con_mode" || return 1;;
+            130) ;;
+            *) return 1;;
+        esac
+        [ "$(cat "$con_mode")" = 130 ] || return 1
+        if $released; then rm -f "$job/w1-mode" || return 1; fi
+    fi
+    $released
+}
+release_link() {
     [ -e "$job/owns-iface" ] || return 0
     [ -e "/sys/class/net/$iface" ] || return 0
     [ "$(cat "/sys/class/net/$iface/ifindex")" = "$(cat "$job/ifindex")" ] || return 0
-    [ "$iface" = lunawifi0 ] || return 1
-    "$job/iw" dev "$iface" del
+    if [ "$route" != spare ]; then
+        [ "$iface" = lunawifi0 ] || return 1
+        "$job/iw" dev "$iface" del; return
+    fi
+    [ "$iface" = p2p0 ] || return 1
+    [ -e "$job/w1-mode" ] || return 0
+    ip link set "$iface" down || return 1
+    if [ -e "$job/address-added" ]; then
+        if ip -4 addr show dev "$iface" | grep -Fq "inet $gateway/24 "; then
+            ip addr del "$gateway/24" dev "$iface" || return 1
+        fi
+    fi
+    if ! "$job/iw" dev "$iface" info | grep -Eq '^[[:space:]]*type managed$'; then
+        "$job/iw" dev "$iface" set type managed || return 1
+    fi
+    if [ -s "$job/ipv6" ]; then cat "$job/ipv6" >"/proc/sys/net/ipv6/conf/$iface/disable_ipv6" || return 1; fi
+    flags=$(cat "$job/flags") || return 1
+    if [ $((flags & 1)) -ne 0 ]; then ip link set "$iface" up || return 1; fi
+    if [ -s "$job/link6" ]; then
+        while IFS= read -r ll; do
+            if ! ip addr show dev "$iface" | grep -Fq "inet6 $ll "; then
+                ip addr add "$ll" dev "$iface" || return 1
+            fi
+        done <"$job/link6"
+    fi
 }

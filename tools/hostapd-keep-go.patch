@@ -18,3 +18,14 @@
 +	} else {
 +		mode_switch_res = nl80211_set_mode(drv, drv->ifindex, nlmode);
 +	}
+--- a/src/ap/beacon.c
++++ b/src/ap/beacon.c
+@@ -92,0 +93,2 @@
++	/* The Unisoc GO firmware receives the beacon instead of a separate
++	 * primary channel argument. Supply DS Params in the beacon head. */
+@@ -94 +96,4 @@
+-	    hw_mode != HOSTAPD_MODE_IEEE80211B)
++	    hw_mode != HOSTAPD_MODE_IEEE80211B &&
++	    !(hw_mode == HOSTAPD_MODE_IEEE80211A &&
++	      hapd->iconf->channel == 44 && hapd->iconf->driver_params &&
++	      os_strcmp(hapd->iconf->driver_params, "station_keep_go=1") == 0))

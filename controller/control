@@ -83,7 +83,8 @@ cleanup() {
     if [ -s "$job/route" ]; then read_iface || return 1; fi
     for name in ap dhcp; do if owned "$name"; then kill "$pid" 2>/dev/null || :; fi; done
     for name in ap dhcp; do
-        if owned "$name"; then sleep 1; fi
+        tries=0
+        while owned "$name" && [ "$tries" -lt 4 ]; do tries=$((tries+1)); sleep 1; done
         if owned "$name"; then return 1; fi
     done
     if test -f "$job/forward-on" && test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1; then echo 0 >/proc/sys/net/ipv4/ip_forward || return 1; fi
@@ -95,6 +96,7 @@ cleanup() {
     rm -f "$job/hostapd/$iface"
     rmdir "$job/hostapd" 2>/dev/null || test ! -d "$job/hostapd" || return 1
     rm -f "$job"/id "$job"/deadline "$job"/confirmed "$job"/forward-on "$job"/owns-iface "$job"/ssid "$job"/freq "$job"/ap.conf "$job"/ap.proc "$job"/dhcp.conf "$job"/dhcp.proc "$job"/leases "$job"/dhcp.pid "$job"/control "$job"/iw "$job"/engine.proc "$job"/bssid "$job"/psk
+    rm -f "$job"/link6 "$job"/ipv6 "$job"/flags "$job"/address-added
     rm -f "$job"/route "$job"/ifindex "$job"/interfaces "$job"/iptables
     rmdir "$job"
 }
@@ -115,6 +117,7 @@ if test "$1" = watch; then
         else
             failures=$((failures+1)); if test "$failures" -ge 3; then unhealthy=true; fault=uplink; fi
         fi
+        if [ "$route" = spare ] && [ "$(cat "$con_mode" 2>/dev/null)" != 6 ]; then unhealthy=true; fault=process; fi
         if ! test -e "$job/confirmed" && test "$(uptime_s)" -ge "$(cat "$job/deadline")"; then unhealthy=true; fi
         if $unhealthy; then
             if [ "$fault" != none ]; then echo "$fault" >"$run/fault"; fi
@@ -194,6 +197,7 @@ for spec in 'filter LUWIFI_F' 'filter LUWIFI_I' 'nat LUWIFI_N'; do if ipt -t ${s
 link=$(uplink); freq=$(printf '%s\n' "$link" | frequency)
 printf '%s\n' "$link" | grep -qx wpa_state=COMPLETED || fail 'No Wi-Fi uplink'
 channel=$(channel_for "$freq") || fail 'Uplink channel unavailable for this pilot'
+[ "$freq" = "$current_freq" ] || fail 'Uplink changed'
 mode=a; test "$freq" -gt 3000 || mode=g
 bssid=$(printf '%s\n' "$link" | upstream); valid_bssid "$bssid" || fail 'Invalid upstream BSSID'
 if $restoring; then
@@ -227,6 +231,7 @@ cp "$base/control" "$base/iw" "$base/interfaces" "$job/"
 if ! command -v iptables >/dev/null 2>&1; then cp "$base/iptables" "$job/"; fi
 setsid "$job/control" watch "$(cat "$job/id")" 9>&- </dev/null >/dev/null 2>&1 &
 stage=interface
+if [ -n "$stock" ]; then stock_ready "$freq" || fail 'stock_channel'; fi
 acquire_iface || fail 'AP interface unavailable'
 stage=firewall
 ipt -N LUWIFI_I; ipt -A LUWIFI_I -p udp --sport 68 --dport 67 -j ACCEPT; ipt -A LUWIFI_I -j DROP; ipt -I INPUT -i "$iface" -j LUWIFI_I
@@ -250,6 +255,19 @@ rsn_pairwise=CCMP
 auth_algs=1
 wpa_psk=$psk
 CFG
+if [ -n "$stock" ]; then
+    printf 'ieee80211n=1\nwmm_enabled=1\n' >>"$job/ap.conf"
+    if [ "$mode" = a ]; then
+        cat >>"$job/ap.conf" <<CFG
+ieee80211ac=1
+ht_capab=[HT40+]
+vht_oper_chwidth=1
+vht_oper_centr_freq_seg0_idx=42
+CFG
+        # W1 accepts DS Params in the tail. Unisoc needs them in the head.
+        if [ "$route" = spare ]; then printf 'vendor_elements=0301%02x\n' "$channel" >>"$job/ap.conf"; fi
+    fi
+fi
 if [ "$route" = go ]; then
     echo 'driver_params=station_keep_go=1' >>"$job/ap.conf"
 fi
@@ -258,13 +276,16 @@ unset psk
 stage=address
 ip link set "$iface" up
 # The vendor DHCP client watches newly created links. Detach just this link.
-if command -v dhcpcd >/dev/null 2>&1; then
+if [ "$route" != spare ] && command -v dhcpcd >/dev/null 2>&1; then
     dhcpcd -x "$iface" >/dev/null 2>&1 || fail 'Cannot detach the system DHCP client from the downstream interface'
 fi
-if ip -4 addr show dev "$iface" | grep -q 'inet '; then
+if [ "$route" = spare ]; then
+    idle_addresses || fail 'Downstream interface has an address'
+elif ip -4 addr show dev "$iface" | grep -q 'inet '; then
     fail 'Downstream interface has an address'
 fi
 ip addr add "$gateway/24" dev "$iface"
+touch "$job/address-added"
 stage=dhcp
 cat >"$job/dhcp.conf" <<CFG
 start 172.31.238.20
@@ -282,15 +303,22 @@ CFG
 # Never advertise an existing link-local address as the DHCP server.
 "$base/busybox" udhcpd -f -I "$gateway" "$job/dhcp.conf" 9>&- </dev/null >/dev/null 2>&1 & record dhcp "$!"
 stage=ready
+# W1 takes about 8-10 s to finish HT_SCAN. Stay within the engine timeout.
+limit=6; if [ -n "$stock" ]; then limit=18; fi
 i=0
 until "$base/hostapd_cli" -p "$job/hostapd" -i "$iface" status 2>/dev/null | grep -qx state=ENABLED; do
-    owned ap && [ "$i" -lt 6 ] || fail 'AP did not start broadcasting'
+    owned ap && [ "$i" -lt "$limit" ] || fail 'AP did not start broadcasting'
     owned dhcp || fail 'DHCP failed to start'
     i=$((i+1)); sleep 1
 done
 owned ap && owned dhcp || fail 'Access point or DHCP failed to start'
 if [ "$route" = go ]; then
     "$base/iw" dev "$iface" info | grep -Eq '^[[:space:]]*type P2P-GO$' || fail 'AP interface unavailable'
+elif [ "$route" = spare ]; then
+    "$base/iw" dev "$iface" info | grep -Eq '^[[:space:]]*type AP$' || fail 'AP interface unavailable'
+fi
+if [ -n "$stock" ]; then
+    "$base/hostapd_cli" -p "$job/hostapd" -i "$iface" status | grep -Fxq "freq=$freq" || fail 'Uplink changed'
 fi
 stage=uplink
 live=$(uplink || :)

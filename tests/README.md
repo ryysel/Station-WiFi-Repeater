@@ -8,6 +8,7 @@ cargo test --locked --manifest-path ../Cargo.toml
 cargo build --locked --manifest-path ../Cargo.toml
 sh ../tests/combinations.sh
 sh ../tests/w1-guard.sh
+sh ../tests/stock-channel.sh
 python3 ../tests/panel.py /path/to/luna
 ```
 

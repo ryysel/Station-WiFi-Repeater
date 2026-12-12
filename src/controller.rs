@@ -20,6 +20,25 @@ pub fn report() -> Value {
     }
     r
 }
+// These are the only factory combinations with physical WPA2, DHCP and
+// bidirectional NAT evidence. scan() checks the full fingerprint, not just
+// the printed model/build. Never trust a profile inherited from the launcher.
+fn stock_profile(r: &Value) -> &'static str {
+    if r["status"] != "matched" {
+        return "";
+    }
+    match (
+        r["board"].as_str(),
+        r["module"].as_str(),
+        r["build"].as_str(),
+    ) {
+        (Some("yandexmini2"), Some("sprdwl_ng"), Some("4829677713")) => "unisoc44",
+        (Some("plum"), Some("vlsicomm"), Some("4795647582")) => "w1-8",
+        (Some("plumnc"), Some("vlsicomm"), Some("4794654278"))
+        | (Some("station2"), Some("vlsicomm"), Some("4829676385")) => "w1-44",
+        _ => "",
+    }
+}
 fn helper(name: &str) -> Option<Command> {
     let mut cmd = Command::new(
         std::env::current_exe()
@@ -28,6 +47,13 @@ fn helper(name: &str) -> Option<Command> {
             .join("controller")
             .join(name),
     );
+    cmd.env_remove("WIFI_STOCK_PROFILE");
+    if name == "control" {
+        cmd.env(
+            "WIFI_STOCK_PROFILE",
+            stock_profile(&crate::wifi_radio::scan()),
+        );
+    }
     cmd.env_remove("LUNA_API_TOKEN")
         .env("WIFI_ENGINE_PID", std::process::id().to_string())
         .stdin(Stdio::null())
@@ -180,6 +206,18 @@ pub fn dispatch(body: &[u8]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stock_profile_requires_exact_match() {
+        let mut r = json!({"status":"matched", "board":"station2", "module":"vlsicomm", "build":"4829676385"});
+        assert_eq!(stock_profile(&r), "w1-44");
+        r["status"] = json!("binding-mismatch");
+        assert_eq!(stock_profile(&r), "");
+        r["status"] = json!("matched");
+        r["build"] = json!("4794649087");
+        assert_eq!(stock_profile(&r), "");
+        r["module"] = json!("moal");
+        assert_eq!(stock_profile(&r), "");
+    }
     #[test]
     fn ieee_key_and_input_validation() {
         let mut t = Trial {

@@ -1,6 +1,6 @@
 id = "station-wifi.repeater"
 name = "Wi-Fi-репитер"
-version = "0.1.0-pilot.7"
+version = "0.1.0-pilot.8"
 entry = "main.lua"
 permissions = ["web"]
 

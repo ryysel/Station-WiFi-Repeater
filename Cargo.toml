@@ -1,6 +1,6 @@
 [package]
 name = "station-wifi-repeater"
-version = "0.1.0-pilot.7"
+version = "0.1.0-pilot.8"
 edition = "2021"
 license = "MIT"
 

@@ -88,8 +88,10 @@ const reasons = {
   channel:'Попробуйте домашний Wi-Fi на канале 1–13 или 36–48.',
   firewall:'На этом ядре недоступны необходимые правила IPv4 NAT.',
   no_concurrent_ap:'Драйвер не объявляет одновременную работу клиента и точки доступа.',
-  w1_concurrency:'На W1 запуск точки может прервать связь с самой колонкой. Проба временно отключена. Можно отправить отчёт NAT.',
+  w1_concurrency:'Для этого W1 не подтверждены сборка или режим второго интерфейса. Сформируйте отчёт NAT.',
   'Invalid Wi-Fi settings':'Проверьте длину названия сети в байтах и пароль WPA2 (8–63 печатных ASCII-символа).',
+  stock_profile:'Для этой версии радиомодуля нет проверенного профиля. Сформируйте отчёт NAT.',
+  stock_channel:'Канал или ширина не соответствует проверенному профилю. Проверьте настройки роутера и обновите состояние.',
   spare_busy:'Второй интерфейс W1 занят или не готов. Сформируйте отчёт.',
   iface_busy:'Интерфейс точки доступа уже занят. Обновите состояние.',
   'AP interface unavailable':'Не удалось подготовить отдельный интерфейс точки доступа.',
@@ -118,7 +120,7 @@ const failureCodes = new Map(Object.entries({
   'SSID: от 1 до 32 байт без управляющих символов':'invalid_ssid',
   'Пароль: 8–63 печатных ASCII-символа':'invalid_password'
 }));
-const checkCodes = ['tools','no_uplink','no_dns','channel','firewall','no_concurrent_ap','w1_concurrency','spare_busy','iface_busy'];
+const checkCodes = ['tools','no_uplink','no_dns','channel','firewall','no_concurrent_ap','w1_concurrency','stock_profile','stock_channel','spare_busy','iface_busy'];
 const stages = ['preflight','prepare','interface','firewall','ap','address','dhcp','ready','uplink','forwarding','session','rollback'];
 function codeOf(value, fallback) {
   return checkCodes.includes(value) ? value : failureCodes.get(value) || fallback;
@@ -149,7 +151,7 @@ function clearNatReport() {
 }
 field('nat-report').onclick = () => {
   const box = field('nat-output');
-  box.value = JSON.stringify({kit:'pilot.7', mode:'nat', failure:natFailure || {action:'client',stage:'client',code:'owner_observation'}, radio:radioReport(inventory)}, null, 2);
+  box.value = JSON.stringify({kit:'pilot.8', mode:'nat', failure:natFailure || {action:'client',stage:'client',code:'owner_observation'}, radio:radioReport(inventory)}, null, 2);
   field('nat-preview').hidden = false;
   field('nat-report').setAttribute('aria-expanded','true');
   box.focus(); box.select();
@@ -203,7 +205,7 @@ field('probe').onclick = () => identify(true);
 field('observation').onchange = () => {field('send').hidden = field('output').hidden = true;};
 field('report').onclick = () => {
   const box = field('output');
-  box.value = JSON.stringify({kit:'pilot.7',radio:radioReport(inventory),nat:state?.nat === true,nat_reason:codeOf(state?.reason, state?.reason === 'ok' ? 'ok' : null),owner_observation:field('observation').value}, null, 2);
+  box.value = JSON.stringify({kit:'pilot.8',radio:radioReport(inventory),nat:state?.nat === true,nat_reason:codeOf(state?.reason, state?.reason === 'ok' ? 'ok' : null),owner_observation:field('observation').value}, null, 2);
   field('send').hidden = false; box.hidden = false; box.focus(); box.select();
 };
 identify();
