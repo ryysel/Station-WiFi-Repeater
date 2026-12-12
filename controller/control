@@ -1,0 +1,306 @@
+#!/bin/sh
+# Stock STA + AP controller. Runs only inside the standalone engine package.
+set -eu
+umask 077
+export LC_ALL=C
+base=$(dirname "$(readlink -f "$0")")
+run=/run/station-wifi-repeater
+job=$run/session
+iface=lunawifi0
+net=172.31.238.0/24
+gateway=172.31.238.1
+mkdir -p "$run"
+stage=preflight
+reported=false
+fail() {
+    reported=true
+    printf '{"error":"%s","stage":"%s"}\n' "$1" "$stage"
+    exit 1
+}
+ipt() { firewall -w 2 "$@"; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
+uplink() {
+    if command -v wpa_cli >/dev/null 2>&1; then wpa_cli -i wlan0 status 2>/dev/null; return; fi
+    "$base/iw" dev wlan0 link 2>/dev/null | awk '/^Connected to /{print "bssid=" $3; print "wpa_state=COMPLETED"} /^[[:space:]]*SSID: /{sub(/^[[:space:]]*SSID: /, ""); print "ssid=" $0} $1=="freq:"{print "freq=" $2}'
+}
+. "$base/interfaces"
+# The self-contained watcher also runs from the per-session RAM directory.
+if [ "$1" != watch ]; then . "$base/profile-v1"; fi
+frequency() { sed -n 's/^freq=\([0-9][0-9]*\)$/\1/p'; }
+channel_for() {
+    case $1 in
+        24[1-7][0-9]) test "$1" -ge 2412 && test "$1" -le 2472 && test $((($1-2412)%5)) = 0 || return 1; echo $((($1-2407)/5));;
+        5180|5200|5220|5240|5745|5765|5785|5805) echo $((($1-5000)/5));;
+        *) return 1;;
+    esac
+}
+client_count() {
+    # The Mini 2 GO driver can return an empty station dump even during traffic.
+    # Report unknown when hostapd's BSS is not ready, rather than a false zero.
+    "$base/busybox" timeout 2 "$base/hostapd_cli" -p "$job/hostapd" -i "$iface" status 2>/dev/null |
+        awk -v iface="$iface" '$0=="state=ENABLED" {enabled=1}
+            $0=="bss[0]=" iface {matched=1}
+            /^num_sta\[0\]=[0-9]+$/ {count=substr($0,index($0,"=")+1); found=1}
+            END {if (enabled && matched && found) print count+0; else print "null"}'
+}
+status() {
+    available=false; radio=unverified; reason=unavailable
+    if [ -s "$job/id" ] && read_iface; then
+        available=true; radio=stock-$route; reason=ok
+    elif select_radio; then
+        available=true; radio=stock-$route
+    fi
+    stored=$(profile_id); auto=off
+    if test -n "$stored"; then auto=enabled; elif test -e "$run/restore-failed"; then auto=failed; fi
+    freq=$(uplink | frequency); state=off; id=; ssid=; clients=0; left=0
+    if test -s "$job/id"; then
+        id=$(cat "$job/id"); ssid=$(cat "$job/ssid" 2>/dev/null || :); state=trial
+        if test -f "$job/confirmed"; then state=active; else left=$(( $(cat "$job/deadline") - $(uptime_s) )); test "$left" -ge 0 || left=0; fi
+        clients=$(client_count)
+    fi
+    fault=none
+    case $(cat "$run/fault" 2>/dev/null || :) in
+        process|uplink|rollback) fault=$(cat "$run/fault");;
+    esac
+    printf '{"fault":"%s","available":%s,"bridge":false,"nat":%s,"mode":"nat","radio":"%s","reason":"%s","profile_supported":true,"saved_session":"%s","restore":"%s","state":"%s","session":"%s","ssid_hex":"%s","clients":%s,"frequency":%s,"seconds_left":%s}\n' "$fault" "$available" "$available" "$radio" "$reason" "$stored" "$auto" "$state" "$id" "$ssid" "$clients" "${freq:-0}" "$left"
+}
+# Only terminate the process recorded for this trial, never a reused system PID.
+owned() {
+    test -s "$job/$1.proc" || return 1
+    read -r pid birth <"$job/$1.proc"
+    test -r "/proc/$pid/stat" && test "$(awk '$3!="Z" {print $22}' "/proc/$pid/stat")" = "$birth"
+}
+record() { printf '%s %s\n' "$2" "$(awk '{print $22}' "/proc/$2/stat")" >"$job/$1.proc"; }
+clean_rules() {
+    table=$1; parent=$2; chain=$3; shift 3
+    if ipt -t "$table" -S "$chain" >/dev/null 2>&1; then
+        if ipt -t "$table" -C "$parent" "$@" -j "$chain" 2>/dev/null; then ipt -t "$table" -D "$parent" "$@" -j "$chain" || return 1; fi
+        ipt -t "$table" -F "$chain" && ipt -t "$table" -X "$chain" || return 1
+    fi
+}
+cleanup() {
+    test -d "$job" || return 0
+    if [ -s "$job/route" ]; then read_iface || return 1; fi
+    for name in ap dhcp; do if owned "$name"; then kill "$pid" 2>/dev/null || :; fi; done
+    for name in ap dhcp; do
+        if owned "$name"; then sleep 1; fi
+        if owned "$name"; then return 1; fi
+    done
+    if test -f "$job/forward-on" && test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1; then echo 0 >/proc/sys/net/ipv4/ip_forward || return 1; fi
+    release_iface || return 1
+    clean_rules nat POSTROUTING LUWIFI_N -s "$net" -o wlan0 || return 1
+    clean_rules filter FORWARD LUWIFI_F || return 1
+    clean_rules filter INPUT LUWIFI_I -i "$iface" || return 1
+    # hostapd normally removes its own socket. Handle interrupted startup too.
+    rm -f "$job/hostapd/$iface"
+    rmdir "$job/hostapd" 2>/dev/null || test ! -d "$job/hostapd" || return 1
+    rm -f "$job"/id "$job"/deadline "$job"/confirmed "$job"/forward-on "$job"/owns-iface "$job"/ssid "$job"/freq "$job"/ap.conf "$job"/ap.proc "$job"/dhcp.conf "$job"/dhcp.proc "$job"/leases "$job"/dhcp.pid "$job"/control "$job"/iw "$job"/engine.proc "$job"/bssid "$job"/psk
+    rm -f "$job"/route "$job"/ifindex "$job"/interfaces "$job"/iptables
+    rmdir "$job"
+}
+# Detached watcher cleans up even if the package or its engine disappears.
+if test "$1" = watch; then
+    token=$2; failures=0
+    while sleep 2; do
+        exec 9>"$run/lock"; flock 9
+        test "$(cat "$job/id" 2>/dev/null)" = "$token" || exit 0
+        read_iface || exit 1
+        unhealthy=false; fault=none
+        if ! owned ap || ! owned dhcp || [ "$(cat /sys/class/net/"$iface"/ifindex 2>/dev/null)" != "$(cat "$job/ifindex")" ] || ! owned engine; then unhealthy=true; fault=process; fi
+        current=$(uplink || :)
+        if printf '%s\n' "$current" | grep -qx wpa_state=COMPLETED &&
+           printf '%s\n' "$current" | grep -Fqx "bssid=$(cat "$job/bssid")" &&
+           test "$(printf '%s\n' "$current" | frequency)" = "$(cat "$job/freq")"; then
+            failures=0
+        else
+            failures=$((failures+1)); if test "$failures" -ge 3; then unhealthy=true; fault=uplink; fi
+        fi
+        if ! test -e "$job/confirmed" && test "$(uptime_s)" -ge "$(cat "$job/deadline")"; then unhealthy=true; fi
+        if $unhealthy; then
+            if [ "$fault" != none ]; then echo "$fault" >"$run/fault"; fi
+            if cleanup; then exit 0; fi
+            echo rollback >"$run/fault"
+        fi
+        flock -u 9; exec 9>&-
+    done
+    exit 0
+fi
+# Wait outside the controller lock. Explicit stop/forget must always win.
+if test "$1" = restore; then
+    if ! test -s "$saved"; then
+        exec 9>"$run/lock"; flock 9
+        if test -e "$pending"; then rm -f "$pending"; touch "$run/restore-failed"; fi
+        status; exit
+    fi
+    requested=$(profile_id); n=0
+    until uplink | grep -qx wpa_state=COMPLETED && get_dns | grep -q '[0-9]'; do
+        test -s "$saved" && test "$n" -lt 24 || break
+        n=$((n+1)); sleep 2
+    done
+fi
+exec 9>"$run/lock"; flock 9
+restoring=false
+case $1 in
+ status) status; exit;;
+ shutdown)
+    # Stopping the service tears down this RAM session, not the opt-in profile.
+    if test -d "$job"; then cleanup || fail 'Rollback incomplete'; fi
+    exit;;
+ forget)
+    IFS= read -r expected
+    test -n "$expected" && test "$(profile_id)" = "$expected" || fail 'Saved profile changed'
+    rm -f "$saved" "$run/restore-failed"; status; exit;;
+ restore)
+    test -s "$saved" && test "$requested" = "$(profile_id)" && test ! -e "$job" && test ! -e "$run/boot-attempt" || { status; exit; }
+    touch "$run/boot-attempt" "$run/restore-failed"
+    # Consume before doing any radio work. A crash or failed attempt cannot loop at boot.
+    mv -f "$saved" "$pending"; restoring=true
+    trap 'rm -f "$pending"' EXIT
+    profile_read || fail 'Invalid saved profile';;
+ stop|confirm|confirm-saved)
+    stage=session
+    IFS= read -r expected
+    test -n "$expected" && test "$(cat "$job/id" 2>/dev/null)" = "$expected" || fail 'Trial expired; reload status'
+    if test "$1" = stop; then
+        rm -f "$saved" "$run/restore-failed"
+        stage=rollback
+        cleanup || fail 'Rollback incomplete'
+        rm -f "$run/fault"
+    else
+        if ! test -f "$job/confirmed" && test "$(uptime_s)" -ge "$(cat "$job/deadline")"; then cleanup; fail 'Trial expired'; fi
+        owned ap && owned dhcp || fail 'Radio session unavailable'
+        live=$(uplink || :)
+        printf '%s\n' "$live" | grep -qx wpa_state=COMPLETED &&
+        printf '%s\n' "$live" | grep -Fqx "bssid=$(cat "$job/bssid")" &&
+        printf '%s\n' "$live" | grep -Fqx "freq=$(cat "$job/freq")" || fail 'Uplink changed'
+        if test "$1" = confirm-saved; then
+            test ! -e "$job/confirmed" && test -s "$job/psk" || fail 'Only an active trial may be saved'
+            profile_write || fail 'Cannot save Wi-Fi profile'
+        fi
+        touch "$job/confirmed"; rm -f "$job/psk" "$run/restore-failed"
+    fi
+    status; exit;;
+ start-psk)
+    test ! -s "$saved" || fail 'Forget the saved network before starting another trial'
+    IFS= read -r ssid && IFS= read -r psk || fail 'Invalid Wi-Fi settings'
+    exec </dev/null;;
+ *) fail 'Unknown operation';;
+esac
+select_radio || fail "$reason"
+case ${WIFI_ENGINE_PID:-} in ''|*[!0-9]*) fail 'Wi-Fi controller unavailable';; esac
+[ -r "/proc/$WIFI_ENGINE_PID/stat" ] || fail 'Wi-Fi controller unavailable'
+test ! -e "$job" || fail 'Interface or session already in use'
+for spec in 'filter LUWIFI_F' 'filter LUWIFI_I' 'nat LUWIFI_N'; do if ipt -t ${spec% *} -S ${spec#* } >/dev/null 2>&1; then fail 'Firewall name already in use'; fi; done
+link=$(uplink); freq=$(printf '%s\n' "$link" | frequency)
+printf '%s\n' "$link" | grep -qx wpa_state=COMPLETED || fail 'No Wi-Fi uplink'
+channel=$(channel_for "$freq") || fail 'Uplink channel unavailable for this pilot'
+mode=a; test "$freq" -gt 3000 || mode=g
+bssid=$(printf '%s\n' "$link" | upstream); valid_bssid "$bssid" || fail 'Invalid upstream BSSID'
+if $restoring; then
+    test "$saved_ap" = "$bssid" || fail 'Saved access point changed'
+else
+    ssidhex=$(printf '%s' "$ssid" | od -An -v -tx1 | tr -d ' \n')
+    valid_key "$psk" && valid_hex "$ssidhex" || fail 'Invalid Wi-Fi settings'
+fi
+home=$(printf '%s\n' "$link" | sed -n 's/^ssid=//p')
+homehex=$(printf '%b' "$home" | od -An -v -tx1 | tr -d ' \n')
+test "$ssidhex" != "$homehex" || fail 'Use a different SSID for the separate subnet'
+# Check the entire /24 against all non-default routes, including more specific ones.
+awk 'function le(s, i,x) {x=0; for(i=7;i>=1;i-=2) x=x*256+(index("0123456789ABCDEF",substr(s,i,1))-1)*16+index("0123456789ABCDEF",substr(s,i+1,1))-1; return x} NR>1 && $8!="00000000" {a=le($2); b=a+4294967295-le($8); if(a<=2887773951 && b>=2887773696) exit 1}' /proc/net/route || fail 'Selected subnet overlaps an existing route'
+printf '%s\n' "$dns" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || fail 'No IPv4 DNS in uplink lease'
+abort_start() {
+    if ! cleanup >&2; then
+        echo rollback >"$run/fault"
+        stage=rollback
+    fi
+    if $restoring; then rm -f "$pending"; fi
+    if ! $reported; then printf '{"error":"NAT setup failed","stage":"%s"}\n' "$stage"; fi
+}
+stage=prepare
+mkdir "$job"; trap abort_start EXIT
+rm -f "$run/fault"
+printf '%s\n' "$bssid" >"$job/bssid"; printf '%s\n' "$psk" >"$job/psk"
+cat /proc/sys/kernel/random/uuid >"$job/id"; echo $(( $(uptime_s)+120 )) >"$job/deadline"
+printf '%s\n' "$ssidhex" >"$job/ssid"; echo "$freq" >"$job/freq"; record engine "$WIFI_ENGINE_PID"
+echo "$route" >"$job/route"
+cp "$base/control" "$base/iw" "$base/interfaces" "$job/"
+if ! command -v iptables >/dev/null 2>&1; then cp "$base/iptables" "$job/"; fi
+setsid "$job/control" watch "$(cat "$job/id")" 9>&- </dev/null >/dev/null 2>&1 &
+stage=interface
+acquire_iface || fail 'AP interface unavailable'
+stage=firewall
+ipt -N LUWIFI_I; ipt -A LUWIFI_I -p udp --sport 68 --dport 67 -j ACCEPT; ipt -A LUWIFI_I -j DROP; ipt -I INPUT -i "$iface" -j LUWIFI_I
+ipt -N LUWIFI_F; ipt -A LUWIFI_F -i "$iface" -o wlan0 -s "$net" -j ACCEPT
+ipt -A LUWIFI_F -i wlan0 -o "$iface" -d "$net" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ipt -A LUWIFI_F -i "$iface" -j DROP; ipt -A LUWIFI_F -o "$iface" -j DROP
+if test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0; then ipt -A LUWIFI_F -j DROP; fi
+ipt -I FORWARD -j LUWIFI_F
+ipt -t nat -N LUWIFI_N; ipt -t nat -A LUWIFI_N -j MASQUERADE; ipt -t nat -I POSTROUTING -s "$net" -o wlan0 -j LUWIFI_N
+stage=ap
+cat >"$job/ap.conf" <<CFG
+interface=$iface
+ctrl_interface=$job/hostapd
+driver=nl80211
+ssid2=$ssidhex
+hw_mode=$mode
+channel=$channel
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+auth_algs=1
+wpa_psk=$psk
+CFG
+unset psk
+"$base/hostapd" "$job/ap.conf" 9>&- </dev/null >/dev/null 2>&1 & record ap "$!"
+stage=address
+ip link set "$iface" up
+# The vendor DHCP client watches newly created links. Detach just this link.
+if command -v dhcpcd >/dev/null 2>&1; then
+    dhcpcd -x "$iface" >/dev/null 2>&1 || fail 'Cannot detach the system DHCP client from the downstream interface'
+fi
+if ip -4 addr show dev "$iface" | grep -q 'inet '; then
+    fail 'Downstream interface has an address'
+fi
+ip addr add "$gateway/24" dev "$iface"
+stage=dhcp
+cat >"$job/dhcp.conf" <<CFG
+start 172.31.238.20
+end 172.31.238.99
+interface $iface
+max_leases 80
+lease_file $job/leases
+pidfile $job/dhcp.pid
+option subnet 255.255.255.0
+option router $gateway
+option dns $dns
+option lease 600
+CFG
+: >"$job/leases"
+# Never advertise an existing link-local address as the DHCP server.
+"$base/busybox" udhcpd -f -I "$gateway" "$job/dhcp.conf" 9>&- </dev/null >/dev/null 2>&1 & record dhcp "$!"
+stage=ready
+i=0
+until "$base/hostapd_cli" -p "$job/hostapd" -i "$iface" status 2>/dev/null | grep -qx state=ENABLED; do
+    owned ap && [ "$i" -lt 6 ] || fail 'AP did not start broadcasting'
+    owned dhcp || fail 'DHCP failed to start'
+    i=$((i+1)); sleep 1
+done
+owned ap && owned dhcp || fail 'Access point or DHCP failed to start'
+stage=uplink
+live=$(uplink || :)
+printf '%s\n' "$live" | grep -qx wpa_state=COMPLETED &&
+printf '%s\n' "$live" | grep -Fqx "bssid=$bssid" &&
+printf '%s\n' "$live" | grep -Fqx "freq=$freq" || fail 'Uplink changed'
+stage=forwarding
+if test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0; then touch "$job/forward-on"; echo 1 >/proc/sys/net/ipv4/ip_forward; fi
+rm -f "$job/ap.conf"
+if $restoring; then
+    # Persist only a previously confirmed, healthy NAT setup on the exact same upstream.
+    live=$(uplink || :)
+    owned ap && owned dhcp && printf '%s\n' "$live" | grep -qx wpa_state=COMPLETED &&
+        printf '%s\n' "$live" | grep -Fqx "bssid=$bssid" &&
+        printf '%s\n' "$live" | grep -Fqx "freq=$freq" || fail 'Uplink changed'
+    touch "$job/confirmed"; rm -f "$job/psk"
+    mv -f "$pending" "$saved"; rm -f "$run/restore-failed"
+fi
+trap - EXIT; status

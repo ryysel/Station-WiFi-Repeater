@@ -77,17 +77,19 @@ input[type="checkbox"] { width: 18px; height: 18px; vertical-align: middle; }
 <a class="btn" target="_blank" rel="noopener noreferrer" href="https://github.com/ryysel/Station-WiFi-Drivers/issues/new?template=radio.yml">Открыть форму отчёта</a></div>
 </section>
 </main>
+<!-- INLINE_TRANSPORT -->
 <script>
 'use strict';
 const field = id => document.getElementById(id);
 const reasons = {
-  tools:'Недоступны системные утилиты. Проверьте комплект Luna для этой модели.',
+  tools:'Недоступны системные утилиты. Проверьте пакет репитера для этой модели.',
   no_uplink:'Подключите колонку к домашнему Wi-Fi и обновите состояние.',
   no_dns:'Нет адреса DNS в домашней сети. Проверьте выдачу адресов на роутере.',
   channel:'Попробуйте домашний Wi-Fi на канале 1–13 или 36–48.',
   firewall:'На этом ядре недоступны необходимые правила IPv4 NAT.',
   no_concurrent_ap:'Драйвер не объявляет одновременную работу клиента и точки доступа.',
   w1_concurrency:'На W1 запуск точки может прервать связь с самой колонкой. Проба временно отключена. Можно отправить отчёт NAT.',
+  'Invalid Wi-Fi settings':'Проверьте длину названия сети в байтах и пароль WPA2 (8–63 печатных ASCII-символа).',
   spare_busy:'Второй интерфейс W1 занят или не готов. Сформируйте отчёт.',
   iface_busy:'Интерфейс точки доступа уже занят. Обновите состояние.',
   'AP interface unavailable':'Не удалось подготовить отдельный интерфейс точки доступа.',
@@ -98,7 +100,7 @@ const reasons = {
   'DHCP failed to start':'Не удалось запустить выдачу адресов.',
   'Rollback incomplete':'Не удалось полностью остановить раздачу. Обновите состояние.',
   'NAT setup failed':'Не удалось настроить отдельную сеть.',
-  'Wi-Fi controller unavailable':'Контроллер не ответил. Обновите состояние и проверьте сборку Luna.'
+  'Wi-Fi controller unavailable':'Контроллер не ответил. Обновите состояние и проверьте службу репитера.'
 };
 // Do not forward request bodies, raw error messages or a full status response.
 const failureCodes = new Map(Object.entries({
@@ -147,7 +149,7 @@ function clearNatReport() {
 }
 field('nat-report').onclick = () => {
   const box = field('nat-output');
-  box.value = JSON.stringify({kit:'wifi.5', mode:'nat', failure:natFailure || {action:'client',stage:'client',code:'owner_observation'}, radio:radioReport(inventory)}, null, 2);
+  box.value = JSON.stringify({kit:'pilot.6', mode:'nat', failure:natFailure || {action:'client',stage:'client',code:'owner_observation'}, radio:radioReport(inventory)}, null, 2);
   field('nat-preview').hidden = false;
   field('nat-report').setAttribute('aria-expanded','true');
   box.focus(); box.select();
@@ -179,11 +181,7 @@ async function identify(probe = false) {
   field('trial-result').textContent = '';
   field('identity').textContent = probe ? 'Проверяю 4addr…' : 'Определяю активный радиомодуль…';
   try {
-    const result = await fetch('/api/wifi-repeater/' + (probe ? 'probe' : 'radio'), probe ? {
-      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ko:previous.fingerprint.ko})
-    } : {cache:'no-store'});
-    if (!result.ok) throw new Error();
-    const r = await result.json();
+    const r = await wifiRPC(probe ? {action:'probe',ko:previous.fingerprint.ko} : {action:'radio'});
     if (r.schema !== 1) throw new Error();
     inventory = r;
     field('identity').textContent = [r.family, r.module, r.sdio, r.board, r.kernel && `Linux ${r.kernel}`, r.build && `ОС ${r.build}`].filter(Boolean).join(' · ') || 'Нет данных о радио';
@@ -205,16 +203,15 @@ field('probe').onclick = () => identify(true);
 field('observation').onchange = () => {field('send').hidden = field('output').hidden = true;};
 field('report').onclick = () => {
   const box = field('output');
-  box.value = JSON.stringify({kit:'wifi.5',radio:radioReport(inventory),nat:state?.nat === true,nat_reason:codeOf(state?.reason, state?.reason === 'ok' ? 'ok' : null),owner_observation:field('observation').value}, null, 2);
+  box.value = JSON.stringify({kit:'pilot.6',radio:radioReport(inventory),nat:state?.nat === true,nat_reason:codeOf(state?.reason, state?.reason === 'ok' ? 'ok' : null),owner_observation:field('observation').value}, null, 2);
   field('send').hidden = false; box.hidden = false; box.focus(); box.select();
 };
 identify();
 let state = null, busy = false, refreshing = false, generation = 0;
 async function request(path, data) {
-  const options = data === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)};
-  const response = await fetch('/api/wifi-repeater' + path, options);
-  const value = await response.json().catch(() => ({}));
-  if (!response.ok) {
+  const action = path.slice(1) || 'status';
+  const value = await wifiRPC(action === 'trial' ? {action,settings:data} : {action,...data});
+  if (value?.error) {
     const failures = {
       ...reasons,
       'WDS: DHCP succeeded but unicast to the gateway failed':'Адрес получен, но шлюз не ответил на адресный запрос. Мост отключён.',
@@ -224,10 +221,10 @@ async function request(path, data) {
       'Use a different SSID for the separate subnet':'Назовите отдельную сеть иначе, чем домашнюю.',
       'Cannot save Wi-Fi profile':'Не удалось сохранить настройки. Можно подтвердить без автозапуска.'
     };
-    const message = Object.hasOwn(failures, value?.error) ? failures[value.error] : value?.error;
-    throw Object.assign(new Error(message || `Luna: HTTP ${response.status}`), {
+    const message = Object.hasOwn(failures, value.error) ? failures[value.error] : 'Не удалось выполнить команду репитера.';
+    throw Object.assign(new Error(message), {
       stage: stages.includes(value?.stage) ? value.stage : null,
-      code: codeOf(value?.error, 'http_error'), http: response.status
+      code: codeOf(value?.error, 'controller_error'), http: null
     });
   }
   if (!value || typeof value.available !== 'boolean') throw new Error('Нет данных о радиомодуле.');
@@ -273,7 +270,7 @@ function show(value) {
   field('settings').hidden = !value.available || !!value.session || !!value.saved_session;
   field('nat-hint').textContent = value.nat && value.available
     ? 'NAT использует штатный драйвер. Перед сохранением проверьте интернет на другом устройстве.'
-    : reasons[value.reason] || 'Для раздачи нужен совместимый комплект Luna и свободный интерфейс Wi-Fi.';
+    : reasons[value.reason] || 'Для раздачи нужен совместимый пакет репитера и свободный интерфейс Wi-Fi.';
   field('radio').textContent = value.radio === 'mac80211_hwsim' ? 'Программное радио · стенд' : '';
   const lines = [];
   if (value.frequency) lines.push(`Связь с роутером: ${value.frequency} МГц.`);
@@ -312,7 +309,7 @@ async function update(action, data) {
       offerNatReport(operation, error.stage || operation, error.code || 'no_response', error.http);
       field('nat-issue').scrollIntoView({block:'nearest'});
     }
-    try { show(await request('')); } catch { state = null; field('status').textContent = 'Нет ответа Luna. Обновите состояние.'; }
+    try { show(await request('')); } catch { state = null; field('status').textContent = 'Нет ответа службы репитера. Проверьте компоненты в Luna.'; }
   } finally { busy = false; controls(); }
 }
 function choose(mode) {
@@ -350,7 +347,7 @@ async function refreshState() {
   } catch {
     if (generation === start) {
       if (state?.mode === 'nat' && !natFailure) offerNatReport('status','status','no_response');
-      state = null; field('status').textContent = 'Нет ответа Luna. Обновите состояние.'; controls();
+      state = null; field('status').textContent = 'Нет ответа службы репитера. Проверьте компоненты в Luna.'; controls();
     }
   } finally { refreshing = false; }
 }

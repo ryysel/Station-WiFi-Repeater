@@ -1,0 +1,27 @@
+# Sourced only by the NAT helper; profiles contain a WPA2 key, never shell commands.
+profiles=/data/yam/var/station-wifi/repeater
+saved=$profiles/confirmed
+pending=$profiles/restoring
+upstream() { sed -n 's/^bssid=//p'; }
+valid_bssid() { printf '%s\n' "$1" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'; }
+valid_uuid() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$'; }
+valid_key() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{64}$'; }
+valid_hex() { printf '%s\n' "$1" | grep -Eq '^([0-9a-f]{2}){1,32}$'; }
+profile_id() {
+    test -s "$saved" || return 0
+    sid=$(head -n 1 "$saved"); if valid_uuid "$sid"; then echo "$sid"; fi
+}
+profile_write() {
+    mkdir -p "$profiles" || return 1
+    chmod 700 "$profiles" || return 1
+    # A same-directory rename makes opt-in atomic; no key is in process arguments.
+    tmp=$(mktemp "$profiles/.new.XXXXXX") || return 1
+    if cat "$job/id" "$job/bssid" "$job/ssid" "$job/psk" >"$tmp" && mv -f "$tmp" "$saved"; then return 0; fi
+    rm -f "$tmp"; return 1
+}
+profile_read() {
+    # Four terminated lines, at most 36+17+64+64 bytes plus newlines.
+    test "$(wc -c <"$pending")" -le 185 && test "$(wc -l <"$pending")" -eq 4 || return 1
+    { IFS= read -r source_id && IFS= read -r saved_ap && IFS= read -r ssidhex && IFS= read -r psk; } <"$pending" || return 1
+    valid_uuid "$source_id" && valid_bssid "$saved_ap" && valid_hex "$ssidhex" && valid_key "$psk"
+}

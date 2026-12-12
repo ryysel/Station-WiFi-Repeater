@@ -1,0 +1,9 @@
+id = "station-wifi.command"
+name = "Команды Wi-Fi-репитера"
+version = "0.1.0-pilot.6"
+entry = "wifi-command"
+permissions = ["exec"]
+
+[launch]
+kind = "binary"
+mode = "oneshot"

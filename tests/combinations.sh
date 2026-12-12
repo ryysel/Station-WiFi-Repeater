@@ -1,7 +1,7 @@
 #!/bin/sh
 # Parse iw output only. No calls to an actual radio or firewall.
 set -eu
-. "${1:-luna}/tools/wifi-nat/interfaces"
+. "$(dirname "$0")/../controller/interfaces"
 select_mode() { printf 'valid interface combinations:\n  * %s\n' "$1" | combination || echo unsupported; }
 [ "$(select_mode '#{ managed, AP } <= 1, #{ P2P-client, P2P-GO } <= 1, total <= 3, #channels <= 2')" = go ]
 [ "$(select_mode '#{ managed, AP, P2P-GO } <= 2, total <= 2, #channels <= 1')" = ap ]

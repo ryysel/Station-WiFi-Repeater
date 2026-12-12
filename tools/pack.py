@@ -1,145 +1,120 @@
-"""Package and verify all stock NAT targets with YAM. Run inside the build directory."""
-import os
+"""Package the engine, relay and inline UI together. No Luna fork or PCM files."""
 import hashlib
 import io
-import json
+import os
+from pathlib import Path
 import shutil
 import subprocess as sp
 import sys
 import tarfile
 import tempfile
-from pathlib import Path
+import tomllib
 
 import yaml
 
 assert __debug__
 r = Path.cwd()
-dist = r / sys.argv[1]
-dist.mkdir()
 repo = Path(__file__).resolve().parents[1]
-yam = Path(os.environ['YAM']).resolve()
-profiles = Path(os.environ['YAM_PROFILES']).resolve()
+plugins = Path('share/luna/plugins')
+spec = yaml.safe_load((repo/'yam.yaml').read_text())
+engine = 'station-wifi-repeater'
 
 
-def sha(b):
-    return hashlib.sha256(b).hexdigest()
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
 
 
-mf = yaml.safe_load((r / "luna/yam.yaml").read_text())
-assert mf["version"] == "0.2.43"
-for arch, digest in {
-    "arm64": "55c8b5e6c6fd1b1c6b7508b9fcb4f77aa4fa0589ea0f26c784a07eb394aacff3",
-    "armhf": "f842854885011be0098f805dcfdc3667483b31635b1d0999481d7557b5274fcb",
-}.items():
-    assert sha((r / "pcm" / ("luna-pcm-" + arch)).read_bytes()) == digest, arch
-version = "0.2.43+wifi.5"
-depends = ["yam/luna =" + version]
-outputs = []
-
-
-def pack(board, source, name):
-    out = dist / (name + "-" + board + ".yampkg")
-    sp.run(
-        [
-            yam,
-            "pack",
-            "--profiles",
-            profiles,
-            "--platform",
-            board,
-            "--source",
-            source,
-            "-o",
-            out,
-        ],
-        check=True,
-        stdout=sp.DEVNULL,
-    )
-    with tarfile.open(fileobj=io.BytesIO(sp.check_output(["zstd", "-dc", out]))) as tar:
-        m = yaml.safe_load(tar.extractfile("MANIFEST.yaml"))
-        files = m["files_sha256"]
-        assert m["target"] == board
-        if name != "luna":
-            assert m["depends"] == depends
-        assert all(sha(tar.extractfile("files/" + f).read()) == h for f, h in files.items())
-        assert not any(f.endswith((".ko", "/wds-link", "/trial", "/worker")) for f in files)
-        if name == "luna":
-            assert m["version"] == version and "share/luna/wifi-radio/sta-cap" in files
-            for helper in helpers:
-                assert "share/luna/wifi-nat/" + helper in files
-        else:
-            assert m["version"] == "0.1.0-pilot.5"
-            assert "share/luna/plugins/station-wifi.repeater/index.html" in files
-    outputs.append((out, len(files)))
+def panel():
+    js = (r/'nacl/nacl-fast.min.js').read_bytes()
+    assert sha(js) == '3ec535c004aeeb225785d8e93fb33bf99f52e399bd7dfc01969b5629baea5131'
+    page = (repo/'panel/plugin/index.html').read_text()
+    marker = '<!-- INLINE_TRANSPORT -->'
+    assert page.count(marker) == 1
+    return page.replace(marker, '<script>\n' + js.decode() + '\n</script>\n<script>\n' +
+                        (repo/'panel/transport.js').read_text() + '\n</script>')
 
 
 def install(src, dest):
-    dest.parent.mkdir(exist_ok=True, parents=True)
-    shutil.copy2(src, dest)
+    shutil.copyfile(src, dest)
     dest.chmod(0o755)
 
 
-scripts = ("control", "profile-v1", "interfaces")
-programs = ("busybox", "hostapd", "hostapd_cli", "iw", "iptables")
-helpers = scripts + programs
-for d in json.loads((r / "luna/luna-manifest.json").read_text())["devices"]:
-    t = d["yam_target"]
-    targets = [t] + {"plum": ["yandexplum"], "cucumber": ["yandexmidi"]}.get(t, [])
-    stage = Path(tempfile.mkdtemp(dir=r / "scratch"))
-    run = stage / "files"
-    shared = run / "share/luna"
-    radio = shared / "wifi-radio"
-    install(r / "target" / d["target"] / "release" / d["binary"], run / "bin/luna")
-    install(r / "luna/tools/luna-postinstall.sh", run / "bin/luna-postinstall")
-    for pcm in ["luna-pcm-armhf", "luna-pcm-arm64"]:
-        install(r / "pcm" / pcm, shared / pcm)
-    tools = r / ("tools-armhf" if t == "mango" else "tools-arm64")
-    shutil.copytree(tools / "licenses", shared / "licenses")
-    shutil.copy2(r / "luna/media-output/LICENSE", shared / "licenses/media-output.txt")
-    shutil.copytree(r / "luna/web", shared / "web")
-    install(
-        r / ("arm-linux-musleabihf-sta-cap" if t == "mango" else "aarch64-linux-musl-sta-cap"),
-        radio / "sta-cap",
-    )
-    nat = shared / "wifi-nat"
-    for n in scripts:
-        install(r / "luna/tools/wifi-nat" / n, nat / n)
-    for n in programs:
-        install(tools / n, nat / n)
-    spec = {
-        k: mf[k] for k in ("name", "license", "description", "provides", "postinstall", "services")
-    }
-    spec.update(
-        version=version, targets=targets, files={"bin/": "files/bin/", "share/": "files/share/"}
-    )
-    (stage / "yam.yaml").write_text(yaml.safe_dump(spec, allow_unicode=True, sort_keys=False))
-    for target in targets:
-        pack(target, stage, "luna")
-        pack(target, repo / "panel", "repeater")
-assert len(outputs) == 24
-print("PASS", len(outputs), "archives,", sum(n for _, n in outputs), "files")
+def stage_files(out, binaries, tools, probe):
+    for suffix, folder in [('engine','engine'), ('command','command'), ('repeater','panel/plugin')]:
+        plugin = out/plugins/('station-wifi.' + suffix)
+        shutil.copytree(repo/folder, plugin)
+        mf = tomllib.loads((plugin/'plugin.toml').read_text())
+        assert mf['id'] == plugin.name and mf['version'] == spec['version']
+        if suffix == 'repeater':
+            (plugin/'index.html').write_text(panel())
+        else:
+            install(binaries/mf['entry'], plugin/mf['entry'])
+    dest = out/plugins/'station-wifi.engine/controller'
+    dest.mkdir()
+    for name in ['control','interfaces','profile-v1']:
+        install(repo/'controller'/name, dest/name)
+    for name in ['busybox','hostapd','hostapd_cli','iptables','iw']:
+        install(tools/name, dest/name)
+    install(probe, dest/'sta-cap')
+    licenses = out/plugins/'station-wifi.engine/licenses'
+    shutil.copytree(tools/'licenses', licenses)
+    shutil.copy2(r/'nacl/LICENSE', licenses/'tweetnacl.txt')
+    shutil.copy2(repo/'LICENSE', licenses/'repeater.txt')
 
-# An offline owner kit is independent of the installed YAM or Luna version.
-kit = dist / "radio-check"
-kit.mkdir()
-for board, arch in [("orion", "arm64"), ("mango", "armhf")]:
-    for name, path in [("radio", "bin/luna"), ("probe", "share/luna/wifi-radio/sta-cap")]:
-        output = kit / (name + "-" + arch)
-        output.write_bytes(sp.check_output([
-            "tar", "--zstd", "-xOf", dist / ("luna-" + board + ".yampkg"), "files/" + path
-        ]))
-        output.chmod(0o755)
-shutil.copy2(r / "luna/LICENSE", kit / "LICENSE.luna")
-shutil.copy2(repo / "tools/owner.sh", kit / "owner.sh")
-shutil.copy2(repo / "docs/REPORT.md", kit / "README.md")
+
+def pack(dist, stage, board):
+    out = dist/('repeater-' + board + '.yampkg')
+    sp.run([os.environ['YAM'],'pack','--profiles',os.environ['YAM_PROFILES'],
+            '--platform',board,'--source',stage,'-o',out],check=True,stdout=sp.DEVNULL)
+    with tarfile.open(fileobj=io.BytesIO(sp.check_output(['zstd','-dc',out]))) as tar:
+        mf = yaml.safe_load(tar.extractfile('MANIFEST.yaml'))
+        files = mf['files_sha256']
+        assert mf['target'] == board and mf['version'] == spec['version']
+        assert mf['depends'] == spec['depends'] and mf['name'] == spec['name']
+        assert not any(f.endswith('.ko') or f == 'bin/luna' for f in files)
+        assert len([f for f in files if f.endswith('/plugin.toml')]) == 3
+        for name, digest in files.items():
+            member = tar.getmember('files/' + name)
+            assert sha(tar.extractfile(member).read()) == digest
+            assert sha((stage/'files'/name).read_bytes()) == digest
+            if name.endswith(('/'+engine,'/wifi-command','/control','/sta-cap')):
+                assert member.mode & 0o111
+        return len(files)
 
 
 def checksums(folder):
-    sums = "".join(f"{sha(p.read_bytes())}  {p.name}\n" for p in sorted(folder.iterdir()) if p.is_file())
-    (folder / "SHA256SUMS").write_text(sums)
+    sums = ''.join(f'{sha(p.read_bytes())}  {p.name}\n' for p in sorted(folder.iterdir()) if p.is_file())
+    (folder/'SHA256SUMS').write_text(sums)
 
 
-checksums(kit)
-with tarfile.open(dist / "radio-check.tar.gz", "w:gz") as package:
-    package.add(kit, arcname=kit.name)
-checksums(dist)
+def main(dist):
+    dist.mkdir()
+    kit = dist/'radio-check'
+    kit.mkdir()
+    outputs = []
+    for arch, target, cc in [('arm64','aarch64-unknown-linux-musl','aarch64-linux-musl'),
+                             ('armhf','armv7-unknown-linux-musleabihf','arm-linux-musleabihf')]:
+        binaries = r/'target'/target/'release'
+        probe = r/(cc+'-sta-cap')
+        install(binaries/engine, kit/('radio-'+arch))
+        install(probe, kit/('probe-'+arch))
+        with tempfile.TemporaryDirectory(dir=r/'scratch') as path:
+            stage = Path(path)
+            shutil.copy2(repo/'yam.yaml',stage/'yam.yaml')
+            stage_files(stage/'files',binaries,r/('tools-'+arch),probe)
+            for board in spec['targets']:
+                if (board == 'mango') == (arch == 'armhf'):
+                    outputs.append(pack(dist,stage,board))
+    assert len(outputs) == 12
+    print('PASS', len(outputs), 'archives,', sum(outputs), 'files')
+    shutil.copy2(repo/'LICENSE',kit/'LICENSE')
+    shutil.copy2(repo/'tools/owner.sh',kit/'owner.sh')
+    shutil.copy2(repo/'docs/REPORT.md',kit/'README.md')
+    checksums(kit)
+    with tarfile.open(dist/'radio-check.tar.gz','w:gz') as archive:
+        archive.add(kit,arcname=kit.name)
+    checksums(dist)
+
+
+if __name__ == '__main__':
+    main(r/sys.argv[1])
