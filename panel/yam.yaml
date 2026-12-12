@@ -1,0 +1,8 @@
+name: station-wifi/repeater
+version: 0.1.0-pilot.5
+license: MIT
+description: Локальная диагностика Wi-Fi, отчёт владельца и проба репитера на совместимых станциях.
+targets: [bergamot, yandexmini, yandexmicro, yandexmini_2, cucumber, plum, yandexstation_2, pickle, mango, orion, yandexmidi, yandexplum]
+depends: ["yam/luna =0.2.43+wifi.5"]
+files:
+  share/luna/plugins/station-wifi.repeater/: plugin/

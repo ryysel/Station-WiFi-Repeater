@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wi-Fi-репитер</title><link rel="stylesheet" href="/luna-panel.css"><style>
+[hidden] { display: none !important; }
+#warning:not([hidden]), #remember-row:not([hidden]) { display: block; margin: 12px 0; cursor: pointer; }
+input[type="checkbox"] { width: 18px; height: 18px; vertical-align: middle; }
+.wrap{max-width:920px}.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+.mode-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:10px;margin:12px 0}
+.mode-grid button{display:grid;gap:4px;text-align:left;background:var(--surf);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:14px;font:inherit;cursor:pointer}
+.mode-grid button[aria-pressed=true]{border-color:var(--acc);background:var(--acc-s)}
+.mode-grid button:disabled{opacity:.6;cursor:default}
+#guide{border-left:3px solid var(--acc);padding:4px 0 4px 16px;margin:20px 0 0}
+#guide ol{padding-left:20px;margin:8px 0}#guide li+li{margin-top:7px}
+#identity,#status,#error{overflow-wrap:anywhere}#error:empty{display:none}
+#settings>.fld,#diagnostics>.fld,#settings>.mut,#diagnostics>.mut,#output{margin:12px 0}
+#settings .g2{grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr));margin-bottom:14px}
+#diagnostics{scroll-margin:18px}#output,#nat-output{width:100%;margin:12px 0;box-sizing:border-box}#nat-issue{border-left:3px solid var(--acc)}.btn{white-space:normal}
+</style></head>
+<body><main class="wrap"><div class="head"><h1>Wi-Fi-репитер</h1></div>
+<section class="card"><h3>Состояние репитера</h3><p id="status" role="status">Читаю данные станции…</p>
+<p id="radio" class="mut"></p><button id="refresh" class="btn">Обновить</button>
+<button id="forget" class="btn" hidden>Отменить автозапуск</button></section>
+<section class="card"><h2>Как раздавать Wi-Fi</h2>
+<div class="mode-grid" role="group" aria-label="Режим репитера">
+<button id="nat-choice" type="button" aria-pressed="true"><strong>Отдельная сеть · NAT</strong><span class="mut">Свой пароль и интернет через колонку</span></button>
+<button id="bridge-choice" type="button" aria-pressed="false" aria-controls="guide" aria-expanded="false"><strong>Домашняя сеть · Мост</strong><span id="bridge-hint" class="mut">Проверить поддержку и открыть инструкцию</span></button>
+</div>
+<input type="hidden" id="mode" value="nat">
+<p class="mut" id="nat-hint"></p>
+<div id="guide" hidden tabindex="-1">
+<h3>Как проверить поддержку моста</h3>
+<p id="guide-why"></p>
+<ol>
+<li>Оставьте колонку подключённой к домашнему Wi-Fi. Для обычной раздачи интернета достаточно NAT, менять драйвер не нужно.</li>
+<li>Откройте диагностику ниже. Если доступна кнопка «Проверить признак 4addr», нажмите её и прочитайте результат. Пароль не нужен.</li>
+<li>Выберите, что проверили, и нажмите «Сформировать отчёт». Скопируйте JSON в форму на GitHub. Если сборка неизвестна, достаточно отчёта без проверки.</li>
+<li>Дождитесь подтверждения совместимости именно вашего модуля и ядра. Для моста роутер тоже должен поддерживать четырёхадресную передачу (WDS). Совпадения названия колонки недостаточно.</li>
+</ol>
+<div class="actions"><button class="btn pri" id="to-diagnostics">К диагностике</button><button class="btn" id="close-guide">Закрыть инструкцию</button></div>
+</div></section>
+<form id="settings" class="card" hidden><h2>Настройки сети</h2>
+<p id="mode-help" class="mut"></p>
+<div class="g2"><label class="fld"><span id="ssid-label">Название сети</span> <input id="ssid" class="in" required maxlength="32" value="Luna-WiFi"></label>
+<label class="fld">Пароль WPA2 <input id="password" class="in" type="password" required minlength="8" maxlength="63" autocomplete="new-password" placeholder="8–63 печатных ASCII-символа"></label></div>
+<p class="mut">При запуске связь с колонкой может прерваться. Проба длится до двух минут. Проверьте подключение клиента, затем подтвердите раздачу с устройства в домашней сети. Без подтверждения точка отключится.</p>
+<label id="warning" hidden><input id="accept" type="checkbox"> При проверке моста связь со станцией может прерваться. Запустить пробу с автооткатом.</label>
+<button id="start" class="btn pri" disabled>Проверить сеть</button></form>
+<section class="card" id="session" hidden><label id="remember-row" hidden><input id="remember" type="checkbox"> Запускать после перезагрузки на этой же домашней точке. На станции сохранится ключ этой отдельной сети.</label>
+<p><button id="confirm" class="btn pri" disabled>Оставить включённой</button> <button id="stop" class="btn" disabled>Выключить</button></p></section>
+<p role="alert" class="bad" id="error"></p>
+<section class="card" id="nat-issue" hidden aria-labelledby="nat-heading">
+<h2 id="nat-heading">Проблема с раздачей через NAT?</h2>
+<p id="nat-explanation" role="status"></p>
+<p>Можно отправить отчёт разработчику. В нём только этап, код ошибки и диагностика Wi-Fi. Пароля, названия сети, адресов и серийного номера нет.</p>
+<button type="button" class="btn" id="nat-report" aria-controls="nat-preview" aria-expanded="false">Показать JSON об ошибке NAT</button>
+<div id="nat-preview" hidden>
+<textarea id="nat-output" class="in" readonly rows="10" aria-label="Отчёт об ошибке NAT"></textarea>
+<p>Проверьте и скопируйте выделенный текст. Вставьте его в поле «JSON об ошибке NAT» на GitHub. Ничего не отправляется автоматически.</p>
+<a class="btn pri" target="_blank" rel="noopener noreferrer" href="https://github.com/ryysel/Station-WiFi-Repeater/issues/new?template=nat.yml">Открыть форму ошибки NAT</a>
+</div></section>
+<section class="card" id="diagnostics" tabindex="-1"><h2>Диагностика Wi-Fi</h2>
+<p id="identity" role="status">Определяю активный радиомодуль…</p>
+<p id="compatibility" class="mut"></p><p id="trial-result"></p>
+<button class="btn" id="scan">Определить заново</button>
+<button class="btn" id="probe" disabled>Проверить признак 4addr</button>
+<p class="mut">Проверка смотрит, отвергает ли ядро режим моста. Даже положительный результат не подтверждает передачу пакетов.</p>
+<label class="fld">Ваш результат <select class="in" id="observation">
+<option value="not-tested">Только диагностика</option><option value="link-lost">Связь пропала</option>
+<option value="recovered">Штатная связь восстановилась</option><option value="no-lease">Клиент не получил адрес</option>
+<option value="lease-only">Есть адрес, нет обратной связи</option><option value="bidirectional">Проверена связь в обе стороны</option>
+</select></label>
+<button class="btn" id="report" disabled>Сформировать отчёт</button>
+<p class="mut">Без паролей, названий сетей, IP, MAC и серийного номера. Скопируйте текст и передайте его разработчику. Автоматической отправки нет.</p>
+<textarea id="output" class="in" hidden readonly rows="11"  aria-label="Отчёт о драйвере"></textarea>
+<div id="send" hidden>
+<p>Скопируйте выделенный JSON. В отчёте на GitHub укажите модель и что удалось проверить.</p>
+<a class="btn" target="_blank" rel="noopener noreferrer" href="https://github.com/ryysel/Station-WiFi-Drivers/issues/new?template=radio.yml">Открыть форму отчёта</a></div>
+</section>
+</main>
+<script>
+'use strict';
+const field = id => document.getElementById(id);
+const reasons = {
+  tools:'Недоступны системные утилиты. Проверьте комплект Luna для этой модели.',
+  no_uplink:'Подключите колонку к домашнему Wi-Fi и обновите состояние.',
+  no_dns:'Нет адреса DNS в домашней сети. Проверьте выдачу адресов на роутере.',
+  channel:'Попробуйте домашний Wi-Fi на канале 1–13 или 36–48.',
+  firewall:'На этом ядре недоступны необходимые правила IPv4 NAT.',
+  no_concurrent_ap:'Драйвер не объявляет одновременную работу клиента и точки доступа.',
+  spare_busy:'Второй интерфейс W1 занят или не готов. Сформируйте отчёт.',
+  iface_busy:'Интерфейс точки доступа уже занят. Обновите состояние.',
+  'AP interface unavailable':'Не удалось подготовить отдельный интерфейс точки доступа.',
+  'Access point or DHCP failed to start':'Не удалось запустить точку или выдачу адресов. Проверьте состояние.',
+  'Selected subnet overlaps an existing route':'Подсеть репитера пересекается с уже используемой сетью.',
+  'Downstream interface has an address':'На втором интерфейсе уже есть адрес. Раздача отменена.',
+  'AP did not start broadcasting':'Точка доступа не начала раздачу. Проверьте канал домашней сети.',
+  'DHCP failed to start':'Не удалось запустить выдачу адресов.',
+  'Rollback incomplete':'Не удалось полностью остановить раздачу. Обновите состояние.',
+  'NAT setup failed':'Не удалось настроить отдельную сеть.',
+  'Wi-Fi controller unavailable':'Контроллер не ответил. Обновите состояние и проверьте сборку Luna.'
+};
+// Do not forward request bodies, raw error messages or a full status response.
+const failureCodes = new Map(Object.entries({
+  'AP interface unavailable':'interface_unavailable', 'AP did not start broadcasting':'ap_failed',
+  'DHCP failed to start':'dhcp_failed', 'Access point or DHCP failed to start':'services_failed',
+  'Selected subnet overlaps an existing route':'subnet_conflict', 'Downstream interface has an address':'address_busy',
+  'Wi-Fi controller unavailable':'controller_unavailable', 'Wi-Fi backend unavailable':'backend_unavailable',
+  'Uplink changed':'uplink_changed', 'No Wi-Fi uplink':'no_uplink', 'No IPv4 DNS in uplink lease':'no_dns',
+  'Trial expired; reload status':'session_changed', 'Trial expired':'trial_expired',
+  'Use a different SSID for the separate subnet':'same_ssid', 'Cannot save Wi-Fi profile':'save_failed',
+  'Rollback incomplete':'rollback_incomplete', 'Firewall name already in use':'firewall_busy',
+  'Interface or session already in use':'interface_busy', 'Radio session unavailable':'session_unavailable',
+  'Cannot detach the system DHCP client from the downstream interface':'dhcp_client_busy',
+  'NAT setup failed':'setup_failed', 'Invalid Wi-Fi settings':'invalid_settings',
+  'SSID: от 1 до 32 байт без управляющих символов':'invalid_ssid',
+  'Пароль: 8–63 печатных ASCII-символа':'invalid_password'
+}));
+const checkCodes = ['tools','no_uplink','no_dns','channel','firewall','no_concurrent_ap','spare_busy','iface_busy'];
+const stages = ['preflight','prepare','interface','firewall','ap','address','dhcp','ready','uplink','forwarding','session','rollback'];
+function codeOf(value, fallback) {
+  return checkCodes.includes(value) ? value : failureCodes.get(value) || fallback;
+}
+function radioReport(r) {
+  if (!r) return null;
+  const pick = (obj, keys) => Object.fromEntries(keys.map(key => [key, obj[key]]));
+  const radio = pick(r, ['schema','family','module','board','sdio','arch','kernel','kernel_config','build','status',
+    'strategy','probe_allowed','guarded_probe','last_trial','trial']);
+  if (r.fingerprint) radio.fingerprint = pick(r.fingerprint, ['arch','kernel','build','module','ko','note','support','support_note','firmware']);
+  return radio;
+}
+let natFailure = null;
+function offerNatReport(action, stage, code, http = null) {
+  const failure = {action, stage, code, http};
+  if (natFailure && JSON.stringify(natFailure) === JSON.stringify(failure)) return;
+  natFailure = failure;
+  field('nat-issue').hidden = false;
+  field('nat-preview').hidden = true;
+  field('nat-report').setAttribute('aria-expanded','false');
+  field('nat-explanation').textContent = `Этап: ${stage}. Код: ${code}.`;
+}
+function clearNatReport() {
+  natFailure = null;
+  field('nat-output').value = '';
+  field('nat-issue').hidden = field('nat-preview').hidden = true;
+  field('nat-report').setAttribute('aria-expanded','false');
+}
+field('nat-report').onclick = () => {
+  const box = field('nat-output');
+  box.value = JSON.stringify({kit:'wifi.5', mode:'nat', failure:natFailure || {action:'client',stage:'client',code:'owner_observation'}, radio:radioReport(inventory)}, null, 2);
+  field('nat-preview').hidden = false;
+  field('nat-report').setAttribute('aria-expanded','true');
+  box.focus(); box.select();
+};
+function guideReason() {
+  const r = inventory;
+  field('guide-why').textContent = r?.guarded_probe === 'rejected'
+    ? 'Ядро отклонило 4addr на этом драйвере. Можно пользоваться отдельной сетью, если доступен NAT.'
+    : r?.guarded_probe === 'not-rejected'
+    ? 'Ядро не отклонило 4addr, но передача данных в обе стороны пока не подтверждена.'
+    : r?.strategy === 'stock-first'
+    ? 'У этого семейства есть признаки поддержки моста. Сначала проверим штатный драйвер.'
+    : 'Для этой сборки мост пока не подтверждён. Открытие инструкции не меняет сеть и не устанавливает драйвер.';
+}
+function guide(open) {
+  field('guide').hidden = !open;
+  field('bridge-choice').setAttribute('aria-expanded', String(open));
+  if (open) { guideReason(); field('guide').focus(); }
+}
+field('to-diagnostics').onclick = () => field('diagnostics').focus();
+field('close-guide').onclick = () => { guide(false); field('bridge-choice').focus(); };
+let inventory = null;
+async function identify(probe = false) {
+  const previous = inventory;
+  inventory = null;
+  field('send').hidden = field('output').hidden = true;
+  field('scan').disabled = field('probe').disabled = field('report').disabled = true;
+  field('compatibility').textContent = '';
+  field('trial-result').textContent = '';
+  field('identity').textContent = probe ? 'Проверяю 4addr…' : 'Определяю активный радиомодуль…';
+  try {
+    const result = await fetch('/api/wifi-repeater/' + (probe ? 'probe' : 'radio'), probe ? {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ko:previous.fingerprint.ko})
+    } : {cache:'no-store'});
+    if (!result.ok) throw new Error();
+    const r = await result.json();
+    if (r.schema !== 1) throw new Error();
+    inventory = r;
+    field('identity').textContent = [r.family, r.module, r.sdio, r.board, r.kernel && `Linux ${r.kernel}`, r.build && `ОС ${r.build}`].filter(Boolean).join(' · ') || 'Нет данных о радио';
+    const why = {'no-phy':'Нет физического интерфейса Wi-Fi.', 'unknown-driver':'Активный драйвер не определён.',
+      'binding-mismatch':'Не совпадают подключение и драйвер.', ambiguous:'Обнаружено несколько вариантов. Автовыбор заблокирован.',
+      'unknown-build':'Эта сборка пока неизвестна. Приложите отчёт.', 'firmware-mismatch':'Не совпадает радиомикрокод.',
+      matched: r.strategy === 'stock-first' ? 'Сначала проверьте штатный драйвер.' : r.strategy === 'counters-only' ? 'Доступна диагностика. Передача 4addr пока не реализована.' : 'Сборка опознана. Мост требует отдельной проверки.'};
+    field('compatibility').textContent = why[r.status] || 'Подбор заблокирован.';
+    guideReason();
+    const verdict = {rejected:'Ядро отклонило 4addr.', 'not-rejected':'Ядро не отклонило 4addr до проверки параметров.', inconclusive:'Проверка не дала однозначного результата.'};
+    field('trial-result').textContent = [verdict[r.guarded_probe], r.last_trial && (r.last_trial === 'gateway-replied' ? 'В прошлой пробе шлюз ответил.' : `Последний этап пробы: ${r.last_trial}.`)].filter(Boolean).join(' ');
+    field('probe').disabled = !r.probe_allowed;
+    field('report').disabled = false;
+  } catch { field('identity').textContent = 'Не удалось прочитать данные. Определите драйвер заново.'; }
+  finally { field('scan').disabled = false; }
+}
+field('scan').onclick = () => identify();
+field('probe').onclick = () => identify(true);
+field('observation').onchange = () => {field('send').hidden = field('output').hidden = true;};
+field('report').onclick = () => {
+  const box = field('output');
+  box.value = JSON.stringify({kit:'wifi.5',radio:radioReport(inventory),nat:state?.nat === true,nat_reason:codeOf(state?.reason, state?.reason === 'ok' ? 'ok' : null),owner_observation:field('observation').value}, null, 2);
+  field('send').hidden = false; box.hidden = false; box.focus(); box.select();
+};
+identify();
+let state = null, busy = false, refreshing = false, generation = 0;
+async function request(path, data) {
+  const options = data === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)};
+  const response = await fetch('/api/wifi-repeater' + path, options);
+  const value = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const failures = {
+      ...reasons,
+      'WDS: DHCP succeeded but unicast to the gateway failed':'Адрес получен, но шлюз не ответил на адресный запрос. Мост отключён.',
+      'Home AP did not pass the WDS data check':'Роутер не выдал адрес через мост. Проверьте поддержку WDS.',
+      'Uplink changed':'Домашняя точка изменилась. Запустите проверку заново.',
+      'Trial expired; reload status':'Время пробы истекло. Обновите состояние.',
+      'Use a different SSID for the separate subnet':'Назовите отдельную сеть иначе, чем домашнюю.',
+      'Cannot save Wi-Fi profile':'Не удалось сохранить настройки. Можно подтвердить без автозапуска.'
+    };
+    const message = Object.hasOwn(failures, value?.error) ? failures[value.error] : value?.error;
+    throw Object.assign(new Error(message || `Luna: HTTP ${response.status}`), {
+      stage: stages.includes(value?.stage) ? value.stage : null,
+      code: codeOf(value?.error, 'http_error'), http: response.status
+    });
+  }
+  if (!value || typeof value.available !== 'boolean') throw new Error('Нет данных о радиомодуле.');
+  return value;
+}
+function controls() {
+  const active = Boolean(state?.session), bridge = field('mode').value === 'bridge';
+  const trial = state?.state === 'trial' && active;
+  const editable = !busy && state?.available && !active && !state?.saved_session;
+  field('ssid-label').textContent = bridge ? 'Название домашней сети' : 'Название отдельной сети';
+  field('mode-help').textContent = bridge
+    ? 'Укажите данные домашней WPA2-сети. До открытия точки проверяются DHCP и адресный ответ шлюза. Роутер должен поддерживать WDS/4addr.'
+    : 'Колонка выдаёт адреса в отдельной подсети. Обнаружение устройств домашней сети не гарантируется.';
+  for (const id of ['ssid','password']) field(id).disabled = !editable;
+  field('nat-choice').disabled = !editable || state?.nat === false;
+  field('bridge-choice').disabled = !!state?.bridge && !editable;
+  field('nat-choice').setAttribute('aria-pressed',String(!bridge));
+  field('bridge-choice').setAttribute('aria-pressed',String(bridge));
+  field('bridge-hint').textContent = state?.bridge ? 'Адреса выдаёт домашний роутер' : 'Мост не подтверждён · Открыть инструкцию';
+  field('session').hidden = !active;
+  if (state?.bridge && !field('guide').hidden) guide(false);
+  field('warning').hidden = !bridge || active;
+  field('accept').disabled = !editable || !bridge;
+  field('start').disabled = !editable || (bridge ? !state.bridge || !field('accept').checked : state.nat === false);
+  field('remember-row').hidden = !(trial && !bridge && state.profile_supported);
+  field('remember').disabled = busy || field('remember-row').hidden;
+  field('confirm').hidden = !trial; field('confirm').disabled = busy || !trial;
+  field('stop').disabled = busy || !active;
+  field('refresh').disabled = busy;
+  field('forget').hidden = !state?.saved_session;
+  field('forget').disabled = busy || !state?.saved_session;
+  field('stop').textContent = state?.saved_session ? 'Выключить и убрать автозапуск' : 'Выключить';
+}
+function show(value) {
+  if (state?.session !== value.session) {
+    field('remember').checked = false; field('accept').checked = false;
+  }
+  state = value;
+  const mode = field('mode');
+  if (value.mode && (value.session || value.state === 'stopping')) mode.value = value.mode;
+  else if (!value.bridge) mode.value = 'nat';
+  else if (value.nat === false) mode.value = 'bridge';
+  field('settings').hidden = !value.available || !!value.session || !!value.saved_session;
+  field('nat-hint').textContent = value.nat && value.available
+    ? 'NAT использует штатный драйвер. Перед сохранением проверьте интернет на другом устройстве.'
+    : reasons[value.reason] || 'Для раздачи нужен совместимый комплект Luna и свободный интерфейс Wi-Fi.';
+  field('radio').textContent = value.radio === 'mac80211_hwsim' ? 'Программное радио · стенд' : '';
+  const lines = [];
+  if (value.frequency) lines.push(`Связь с роутером: ${value.frequency} МГц.`);
+  if (value.session) {
+    const bytes = Uint8Array.from((value.ssid_hex || '').match(/../g) || [], h => parseInt(h, 16));
+    lines.push(`Сеть: ${new TextDecoder().decode(bytes)}.`);
+    lines.push(Number.isInteger(value.clients) ? `Подключено устройств: ${value.clients}.` : 'Число подключённых устройств пока недоступно.');
+    lines.push(value.state === 'trial' ? `До автоотката: ${value.seconds_left} с.` : 'Раздача включена.');
+  } else lines.push(value.state === 'stopping' ? 'Идёт отключение точки…' : 'Раздача выключена.');
+  if (value.saved_session) lines.push('Автозапуск включён.');
+  if (value.restore === 'failed') lines.push('Автозапуск отменён. Проверьте домашнюю сеть и повторите пробу.');
+  field('status').textContent = lines.join(' ');
+  if (natFailure && !['check','status','monitor','restore'].includes(natFailure.action)) return;
+  if (['process','uplink','rollback'].includes(value.fault)) offerNatReport('monitor','watch',value.fault);
+  else if (value.restore === 'failed') offerNatReport('restore','restore','restore_failed');
+  else if (!value.available && !value.session && !value.bridge) offerNatReport('check','preflight',codeOf(value.reason,'unavailable'));
+  else if (['check','status'].includes(natFailure?.action)) clearNatReport();
+  else if (value.session && value.mode === 'nat' && !natFailure) {
+    field('nat-issue').hidden = false;
+    field('nat-explanation').textContent = 'Если точка не видна, не выдаёт адрес или нет интернета, приложите отчёт.';
+  } else if (!natFailure) clearNatReport();
+}
+async function update(action, data) {
+  if (busy) return;
+  ++generation; busy = true; controls();
+  const nat = (data?.mode || state?.mode || field('mode').value) === 'nat';
+  const operation = action.slice(1) || 'status';
+  try {
+    const result = await request(action, data);
+    if (nat && action) clearNatReport();
+    show(result); field('error').textContent = '';
+  }
+  catch (error) {
+    field('error').textContent = error.message;
+    if (nat && (action || !natFailure)) {
+      offerNatReport(operation, error.stage || operation, error.code || 'no_response', error.http);
+      field('nat-issue').scrollIntoView({block:'nearest'});
+    }
+    try { show(await request('')); } catch { state = null; field('status').textContent = 'Нет ответа Luna. Обновите состояние.'; }
+  } finally { busy = false; controls(); }
+}
+function choose(mode) {
+  if (mode === 'bridge' && !state?.bridge) { guide(true); return; }
+  if (busy || !state?.available || state.session || state.saved_session) return;
+  guide(false);
+  if (field('mode').value === mode) return;
+  field('mode').value = mode;
+  field('accept').checked = false; field('password').value = ''; controls();
+}
+field('nat-choice').onclick = () => choose('nat');
+field('bridge-choice').onclick = () => choose('bridge');
+field('accept').onchange = controls;
+field('settings').onsubmit = event => {
+  event.preventDefault(); if (field('start').disabled) return;
+  const password = field('password').value; field('password').value = '';
+  update('/trial', {mode:field('mode').value, ssid:field('ssid').value, password});
+};
+field('refresh').onclick = () => update('');
+field('confirm').onclick = () => {
+  const data = {session:state.session};
+  if (!field('remember').disabled && field('remember').checked) data.remember = true;
+  update('/confirm', data);
+};
+field('forget').onclick = () => update('/forget', {session:state.saved_session});
+field('stop').onclick = () => update('/stop', {session:state.session});
+// Background reads must not disable confirm or undo a newer stop/forget.
+async function refreshState() {
+  if (busy || refreshing || document.hidden) return;
+  const start = generation;
+  refreshing = true;
+  try {
+    const value = await request('');
+    if (generation === start) { show(value); controls(); }
+  } catch {
+    if (generation === start) {
+      if (state?.mode === 'nat' && !natFailure) offerNatReport('status','status','no_response');
+      state = null; field('status').textContent = 'Нет ответа Luna. Обновите состояние.'; controls();
+    }
+  } finally { refreshing = false; }
+}
+update('');
+setInterval(() => {
+  if (state?.session || state?.saved_session || state?.state === 'stopping' || !state) refreshState();
+}, 5000);
+document.addEventListener('visibilitychange', refreshState);
+</script></body></html>

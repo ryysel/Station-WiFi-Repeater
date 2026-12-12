@@ -1,0 +1,8 @@
+id = "station-wifi.repeater"
+name = "Wi-Fi-репитер"
+version = "0.1.0-pilot.5"
+entry = "main.lua"
+permissions = ["web", "wifi.repeater"]
+
+[launch]
+mode = "service"
